@@ -957,6 +957,108 @@ select:focus-visible {
   gap: 14px;
 }
 
+.nav-live {
+  border-color: oklch(38% 0.09 152 / 0.7);
+  background: var(--live-soft);
+  color: var(--live);
+}
+
+.insights-grid {
+  display: grid;
+  grid-template-columns: 1.1fr 1fr 1fr 1.1fr;
+  gap: 18px;
+  align-items: center;
+}
+
+.dmg-bar {
+  display: flex;
+  width: 100%;
+  height: 8px;
+  border-radius: 4px;
+  overflow: hidden;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  margin: 8px 0 4px;
+}
+
+.dmg-seg-ad {
+  background: var(--ad);
+}
+
+.dmg-seg-ap {
+  background: var(--ap);
+}
+
+.dmg-seg-hyb {
+  background: var(--accent);
+}
+
+.build-options-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.build-option-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px 16px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-strong);
+  background: oklch(13% 0.015 248 / 0.92);
+  transition: border-color 180ms ease, transform 180ms ease;
+}
+
+.build-option-card:hover {
+  border-color: var(--accent);
+  transform: translateY(-2px);
+}
+
+.asset-row {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.asset-label {
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--fg-subtle);
+  font-family: var(--font-mono);
+}
+
+.asset-icons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  align-items: center;
+}
+
+.asset-icon {
+  width: 30px;
+  height: 30px;
+  border-radius: 6px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg);
+  object-fit: cover;
+}
+
+.rune-icon {
+  border-radius: 50%;
+  padding: 2px;
+  background: oklch(16% 0.02 248);
+}
+
+.asset-chip {
+  font-size: 10px;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: var(--surface-raised);
+  border: 1px solid var(--border);
+}
+
 .field {
   display: flex;
   flex-direction: column;
@@ -1040,7 +1142,9 @@ select:focus-visible {
   .showcase-layout,
   .grid-2,
   .stat-strip,
-  .mastery-grid {
+  .mastery-grid,
+  .insights-grid,
+  .build-options-grid {
     grid-template-columns: 1fr;
   }
 }

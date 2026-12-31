@@ -10,15 +10,21 @@ import {
   acceptLcuAccount,
   getBootstrap,
   getChampionCatalog,
+  getLoadoutAssets,
   listMatchesPage,
+  onChampSelectUpdated,
+  onGameEnded,
+  onLcuPhaseChanged,
   onSyncProgress,
   syncActiveHistory,
+  type LoadoutAssets,
 } from "./lib/tauri";
 import { buildChampionIndex, SPOTLIGHT_CHAMPIONS } from "./lib/champions";
 import type {
   BootstrapPayload,
   ChampionCatalogEntry,
   FriendEntry,
+  SanitizedChampSelect,
   SyncProgressEvent,
 } from "./lib/types";
 
@@ -26,6 +32,8 @@ export function App() {
   const [tab, setTab] = useState<NavTab>("home");
   const [data, setData] = useState<BootstrapPayload | null>(null);
   const [catalog, setCatalog] = useState<ChampionCatalogEntry[]>(SPOTLIGHT_CHAMPIONS);
+  const [loadoutAssets, setLoadoutAssets] = useState<LoadoutAssets | null>(null);
+  const [liveSession, setLiveSession] = useState<SanitizedChampSelect | null>(null);
   const [showOnboarding, setShowOnboarding] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [syncProgress, setSyncProgress] = useState<SyncProgressEvent | null>(null);
@@ -35,8 +43,12 @@ export function App() {
 
   const loadCatalog = useCallback(async () => {
     try {
-      const entries = await getChampionCatalog();
+      const [entries, assets] = await Promise.all([
+        getChampionCatalog(),
+        getLoadoutAssets().catch(() => null),
+      ]);
       if (entries.length > 0) setCatalog(entries);
+      if (assets) setLoadoutAssets(assets);
     } catch {
       // Keep spotlight fallback if offline on first launch.
     }
@@ -59,17 +71,41 @@ export function App() {
     void loadBootstrap();
     void loadCatalog();
     let cancelled = false;
-    let unlisten: (() => void) | undefined;
-    void onSyncProgress((ev) => setSyncProgress(ev)).then((fn) => {
-      if (cancelled) {
-        fn();
-      } else {
-        unlisten = fn;
-      }
-    });
+    const unlisteners: Array<() => void> = [];
+    const register = (p: Promise<() => void>) => {
+      void p.then((fn) => {
+        if (cancelled) fn();
+        else unlisteners.push(fn);
+      });
+    };
+
+    register(onSyncProgress((ev) => setSyncProgress(ev)));
+    register(
+      onLcuPhaseChanged((phase) => {
+        setData((prev) => (prev ? { ...prev, gameflow_phase: phase } : prev));
+        if (phase === "ChampSelect") {
+          setTab("live-draft");
+        } else if (phase !== "ChampSelect") {
+          setLiveSession(null);
+          setTab((curr) => (curr === "live-draft" ? "home" : curr));
+        }
+      })
+    );
+    register(
+      onChampSelectUpdated((session) => {
+        setLiveSession(session);
+        if (session) setTab("live-draft");
+      })
+    );
+    register(
+      onGameEnded(() => {
+        void loadBootstrap();
+      })
+    );
+
     return () => {
       cancelled = true;
-      if (unlisten) unlisten();
+      for (const fn of unlisteners) fn();
     };
   }, [loadBootstrap, loadCatalog]);
 
@@ -127,12 +163,16 @@ export function App() {
     );
   }
 
+  const liveDraftActive =
+    data.gameflow_phase === "ChampSelect" || liveSession !== null;
+
   return (
     <div className="app-shell">
       <Sidebar
         active={tab}
         onSelect={setTab}
         patchLabel={data.snapshot_meta?.patch ?? "local"}
+        liveDraftActive={liveDraftActive}
       />
       <div className="main-area">
         <header className="topbar">
@@ -182,8 +222,24 @@ export function App() {
               />
             )}
 
+            {tab === "live-draft" && (
+              <DraftView
+                mode="live"
+                gameflowPhase={data.gameflow_phase}
+                liveSession={liveSession}
+                championIndex={championIndex}
+                loadoutAssets={loadoutAssets}
+              />
+            )}
+
             {tab === "draft" && (
-              <DraftView gameflowPhase={data.gameflow_phase} championIndex={championIndex} />
+              <DraftView
+                mode="simulator"
+                gameflowPhase={data.gameflow_phase}
+                liveSession={null}
+                championIndex={championIndex}
+                loadoutAssets={loadoutAssets}
+              />
             )}
 
             {tab === "friends" && (

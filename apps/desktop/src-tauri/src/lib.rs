@@ -21,8 +21,8 @@ use crate::postgame::{analyze_match, PostGameReport};
 use crate::team_optimizer::{optimize_premade_picks, PremadeSlot, TeamDraftPlan};
 use crate::keyring_store::{OsKeyringStore, SecretStore, KEY_GEMINI_API, KEY_RIOT_API};
 use crate::lcu::{
-    default_lockfile_paths, discover_lockfile, GameflowPhase, LcuClient, LcuSummoner,
-    RuneImportOutcome, RunePagePayload, SanitizedChampSelect,
+    default_lockfile_paths, discover_lockfile, FullLoadoutOutcome, GameflowPhase, ItemSetPayload,
+    LcuClient, LcuSummoner, RuneImportOutcome, RunePagePayload, SanitizedChampSelect,
 };
 use crate::riot_api::RiotApiClient;
 use crate::snapshot_sync::{read_local_snapshot_meta, sync_snapshot_if_newer, SnapshotMeta, SyncStatus};
@@ -54,15 +54,35 @@ pub struct AppState {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ChampionCatalogEntry {
-    pub champ_id: i64,
-    pub key_name: String,
+pub struct LoadoutAssets {
+    pub patch: String,
+    pub items: std::collections::HashMap<i64, AssetEntry>,
+    pub runes: std::collections::HashMap<i64, AssetEntry>,
+    pub spells: std::collections::HashMap<i64, AssetEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AssetEntry {
+    pub id: i64,
     pub name: String,
-    pub title: String,
-    pub damage_hint: String,
     pub icon_url: String,
-    pub splash_url: String,
-    pub loading_url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TeamDamageProfile {
+    pub ap: usize,
+    pub ad: usize,
+    pub hybrid: usize,
+    pub frontline: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DraftInsights {
+    pub ally_profile: TeamDamageProfile,
+    pub enemy_profile: TeamDamageProfile,
+    pub estimated_win_prob: f64,
+    pub alerts: Vec<String>,
+    pub suggested_bans: Vec<i64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -476,12 +496,341 @@ async fn get_live_champ_select(
         .map_err(|e| e.to_string())
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChampionCatalogEntry {
+    pub champ_id: i64,
+    pub key_name: String,
+    pub name: String,
+    pub title: String,
+    pub damage_hint: String,
+    pub icon_url: String,
+    pub splash_url: String,
+    pub loading_url: String,
+}
+
 #[tauri::command]
 async fn import_lolcoach_runes(payload: RunePagePayload) -> Result<RuneImportOutcome, String> {
     let info = discover_lockfile(&default_lockfile_paths())
         .ok_or_else(|| "Abre el cliente de League of Legends para importar runas.".to_string())?;
     let client = LcuClient::new(info).map_err(|e| e.to_string())?;
     client.import_rune_page(&payload).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn import_full_loadout(
+    runes: Option<RunePagePayload>,
+    spells: Option<(i64, i64)>,
+    item_set: Option<ItemSetPayload>,
+) -> Result<FullLoadoutOutcome, String> {
+    let info = discover_lockfile(&default_lockfile_paths())
+        .ok_or_else(|| "Abre el cliente de League of Legends para importar.".to_string())?;
+    let client = LcuClient::new(info).map_err(|e| e.to_string())?;
+
+    let mut outcome = FullLoadoutOutcome {
+        runes: None,
+        spells: None,
+        item_set: None,
+        warnings: Vec::new(),
+    };
+
+    if let Some(ref r) = runes {
+        match client.import_rune_page(r).await {
+            Ok(res) => outcome.runes = Some(format!("Runas '{}' ({})", res.page_name, res.action)),
+            Err(e) => outcome.warnings.push(format!("Runas: {e}")),
+        }
+    }
+    if let Some((s1, s2)) = spells {
+        if s1 > 0 && s2 > 0 {
+            match client.set_summoner_spells(s1, s2).await {
+                Ok(()) => outcome.spells = Some("Hechizos aplicados en sala".to_string()),
+                Err(e) => outcome
+                    .warnings
+                    .push(format!("Hechizos (solo funciona dentro de Champ Select): {e}")),
+            }
+        }
+    }
+    if let Some(ref set) = item_set {
+        match client.import_item_set(set).await {
+            Ok(title) => outcome.item_set = Some(format!("Set de ítems '{title}' guardado en tienda")),
+            Err(e) => outcome.warnings.push(format!("Ítems: {e}")),
+        }
+    }
+
+    Ok(outcome)
+}
+
+#[tauri::command]
+async fn get_loadout_assets(state: State<'_, AppState>) -> Result<LoadoutAssets, String> {
+    let _guard = state.snapshot_lock.read().await;
+    let snap_path = state.data_dir.join("snapshot.db");
+    let mut items = std::collections::HashMap::new();
+    let mut runes = std::collections::HashMap::new();
+    let mut spells = std::collections::HashMap::new();
+    let mut patch = "16.24.1".to_string();
+
+    if snap_path.is_file() {
+        if let Ok(conn) = Connection::open_with_flags(
+            &snap_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        ) {
+            if let Ok(fp) = conn.query_row(
+                "SELECT value FROM meta WHERE key = 'full_patch'",
+                [],
+                |r| r.get::<_, String>(0),
+            ) {
+                if !fp.is_empty() {
+                    patch = fp;
+                }
+            }
+            if let Ok(mut stmt) = conn.prepare("SELECT item_id, name FROM items") {
+                if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))) {
+                    for (id, name) in rows.flatten() {
+                        items.insert(
+                            id,
+                            AssetEntry {
+                                id,
+                                name,
+                                icon_url: format!("https://ddragon.leagueoflegends.com/cdn/{patch}/img/item/{id}.png"),
+                            },
+                        );
+                    }
+                }
+            }
+            if let Ok(mut stmt) = conn.prepare("SELECT rune_id, name, icon_path FROM runes") {
+                if let Ok(rows) = stmt.query_map([], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+                }) {
+                    for (id, name, icon_path) in rows.flatten() {
+                        runes.insert(
+                            id,
+                            AssetEntry {
+                                id,
+                                name,
+                                icon_url: format!("https://ddragon.leagueoflegends.com/cdn/img/{icon_path}"),
+                            },
+                        );
+                    }
+                }
+            }
+            if let Ok(mut stmt) = conn.prepare("SELECT spell_id, name, icon_url FROM summoner_spells") {
+                if let Ok(rows) = stmt.query_map([], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+                }) {
+                    for (id, name, icon_url) in rows.flatten() {
+                        spells.insert(id, AssetEntry { id, name, icon_url });
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(LoadoutAssets {
+        patch,
+        items,
+        runes,
+        spells,
+    })
+}
+
+fn summarize_team_profile(conn: &Connection, champ_ids: &[i64]) -> TeamDamageProfile {
+    let mut prof = TeamDamageProfile {
+        ap: 0,
+        ad: 0,
+        hybrid: 0,
+        frontline: 0,
+    };
+    for &cid in champ_ids {
+        if cid <= 0 {
+            continue;
+        }
+        let row: Option<(String, String, i64)> = conn
+            .query_row(
+                "SELECT damage_hint, tags_json, defense_stat FROM champions WHERE champ_id = ?1",
+                [cid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .ok();
+        if let Some((dmg, tags, def)) = row {
+            match dmg.as_str() {
+                "AP" => prof.ap += 1,
+                "AD" => prof.ad += 1,
+                _ => prof.hybrid += 1,
+            }
+            if def >= 7 || tags.contains("Tank") || tags.contains("Fighter") {
+                prof.frontline += 1;
+            }
+        }
+    }
+    prof
+}
+
+#[tauri::command]
+async fn get_draft_insights(
+    state: State<'_, AppState>,
+    ally_ids: Vec<i64>,
+    enemy_ids: Vec<i64>,
+    banned_ids: Vec<i64>,
+    target_role: String,
+) -> Result<DraftInsights, String> {
+    let _guard = state.snapshot_lock.read().await;
+    let snap_path = state.data_dir.join("snapshot.db");
+    let snap = Connection::open_with_flags(
+        &snap_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|_| "Descarga un snapshot primero desde Ajustes.".to_string())?;
+    let patch = read_local_snapshot_meta(&snap_path)
+        .ok()
+        .flatten()
+        .map(|m| m.patch)
+        .unwrap_or_else(|| "16.24".to_string());
+
+    let ally_profile = summarize_team_profile(&snap, &ally_ids);
+    let enemy_profile = summarize_team_profile(&snap, &enemy_ids);
+
+    let mut alerts = Vec::new();
+    let mut prob = 50.0f64;
+
+    if ally_profile.ad >= 3 && ally_profile.ap == 0 {
+        alerts.push("Tu equipo es casi 100% AD: prioriza daño mágico (AP) si tienes opción.".into());
+        prob -= 2.5;
+    } else if ally_profile.ap >= 3 && ally_profile.ad == 0 {
+        alerts.push("Tu equipo es casi 100% AP: prioriza daño físico (AD) si tienes opción.".into());
+        prob -= 2.5;
+    }
+    if ally_ids.len() >= 3 && ally_profile.frontline == 0 {
+        alerts.push("Falta frontline/engage en tu composición: considera un tanque o luchador.".into());
+        prob -= 2.0;
+    }
+    if enemy_profile.ad >= 3 && enemy_profile.ap == 0 {
+        alerts.push("El rival es casi todo AD: armadura / Tabis rendirán muchísimo.".into());
+        prob += 1.5;
+    } else if enemy_profile.ap >= 3 && enemy_profile.ad == 0 {
+        alerts.push("El rival es casi todo AP: resistencia mágica / Mercurio rendirán muchísimo.".into());
+        prob += 1.5;
+    }
+
+    // Factor in observed matchup winrate deltas where available.
+    for &a in &ally_ids {
+        for &e in &enemy_ids {
+            if a <= 0 || e <= 0 {
+                continue;
+            }
+            if let Ok((g, w)) = snap.query_row(
+                "SELECT SUM(games), SUM(wins) FROM matchup_stats WHERE patch = ?1 AND champ_id = ?2 AND enemy_champ_id = ?3",
+                rusqlite::params![patch, a, e],
+                |r| Ok((r.get::<_, Option<i64>>(0)?.unwrap_or(0), r.get::<_, Option<i64>>(1)?.unwrap_or(0))),
+            ) {
+                if g >= 5 {
+                    let wr = (w as f64 + 10.0) / (g as f64 + 20.0);
+                    prob += (wr - 0.50) * 18.0;
+                }
+            }
+        }
+    }
+
+    let mut excluded: HashSet<i64> = banned_ids.into_iter().collect();
+    excluded.extend(ally_ids);
+    excluded.extend(enemy_ids);
+    let mut suggested_bans = Vec::new();
+    if let Ok(mut stmt) = snap.prepare(
+        "SELECT champ_id, SUM(games), SUM(wins) FROM champion_role_stats
+         WHERE patch = ?1 AND region_group = 'GLOBAL_HIGH' AND role = ?2
+         GROUP BY champ_id
+         ORDER BY SUM(games) DESC, SUM(wins) DESC
+         LIMIT 20",
+    ) {
+        if let Ok(rows) = stmt.query_map(rusqlite::params![patch, target_role], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
+        }) {
+            for (cid, g, w) in rows.flatten() {
+                if excluded.contains(&cid) || g < 4 {
+                    continue;
+                }
+                if (w as f64 / g as f64) >= 0.50 {
+                    suggested_bans.push(cid);
+                }
+                if suggested_bans.len() >= 5 {
+                    break;
+                }
+            }
+        }
+    }
+
+    Ok(DraftInsights {
+        ally_profile,
+        enemy_profile,
+        estimated_win_prob: ((prob.clamp(30.0, 70.0)) * 10.0).round() / 10.0,
+        alerts,
+        suggested_bans,
+    })
+}
+
+fn spawn_lcu_watcher(
+    app: AppHandle,
+    db: Arc<Mutex<Connection>>,
+) {
+    tauri::async_runtime::spawn(async move {
+        let mut last_phase = String::new();
+        let mut last_session_sig = String::new();
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            let Some(info) = discover_lockfile(&default_lockfile_paths()) else {
+                if last_phase != "Offline" {
+                    last_phase = "Offline".to_string();
+                    last_session_sig.clear();
+                    let _ = app.emit("lcu-phase-changed", "Offline");
+                }
+                continue;
+            };
+            let Ok(client) = LcuClient::new(info) else {
+                continue;
+            };
+            let phase = match client.get_gameflow_phase().await {
+                Ok(p) => format!("{p:?}"),
+                Err(_) => {
+                    if last_phase != "Offline" {
+                        last_phase = "Offline".to_string();
+                        last_session_sig.clear();
+                        let _ = app.emit("lcu-phase-changed", "Offline");
+                    }
+                    continue;
+                }
+            };
+            if phase != last_phase {
+                let prev = last_phase.clone();
+                last_phase = phase.clone();
+                let _ = app.emit("lcu-phase-changed", &phase);
+                if phase == "EndOfGame" || phase == "WaitingForStats" {
+                    let _ = app.emit("lcu-game-ended", &phase);
+                }
+                if prev == "ChampSelect" && phase != "ChampSelect" {
+                    last_session_sig.clear();
+                    let _ = app.emit("lcu-champ-select-updated", serde_json::Value::Null);
+                }
+            }
+            if phase == "ChampSelect" {
+                let roster: HashSet<String> = {
+                    if let Ok(conn) = db.lock() {
+                        list_friends(&conn)
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|f| f.riot_id.to_ascii_lowercase())
+                            .collect()
+                    } else {
+                        HashSet::new()
+                    }
+                };
+                if let Ok(Some(session)) = client.get_champ_select_session(&roster).await {
+                    let sig = serde_json::to_string(&session).unwrap_or_default();
+                    if sig != last_session_sig {
+                        last_session_sig = sig;
+                        let _ = app.emit("lcu-champ-select-updated", &session);
+                    }
+                }
+            }
+        }
+    });
 }
 
 #[tauri::command]
@@ -968,8 +1317,12 @@ pub fn run() {
                 .build()
                 .expect("build snapshot download client");
 
+            let db_arc = Arc::new(Mutex::new(conn));
+            let watcher_handle = app.handle().clone();
+            let watcher_db = Arc::clone(&db_arc);
+
             app.manage(AppState {
-                db: Arc::new(Mutex::new(conn)),
+                db: db_arc,
                 snapshot_lock: Arc::new(RwLock::new(())),
                 data_dir,
                 secrets: Arc::new(OsKeyringStore),
@@ -977,6 +1330,7 @@ pub fn run() {
                 download_http,
                 catalog_cache: Arc::new(Mutex::new(None)),
             });
+            spawn_lcu_watcher(watcher_handle, watcher_db);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -989,6 +1343,9 @@ pub fn run() {
             trigger_snapshot_sync,
             get_live_champ_select,
             import_lolcoach_runes,
+            import_full_loadout,
+            get_loadout_assets,
+            get_draft_insights,
             save_friend,
             remove_friend,
             sync_friend_champion_pool,

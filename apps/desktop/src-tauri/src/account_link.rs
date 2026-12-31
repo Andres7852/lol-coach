@@ -106,6 +106,8 @@ mod tests {
     fn sample_lcu(puuid: &str, name: &str) -> LcuSummoner {
         LcuSummoner {
             puuid: puuid.into(),
+            summoner_id: 123,
+            account_id: 456,
             game_name: name.into(),
             tag_line: "LAN".into(),
             profile_icon_id: 29,

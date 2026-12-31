@@ -1,105 +1,165 @@
-import { useState } from "react";
-import { RefreshCw, Sparkles } from "lucide-react";
+import { useCallback, useEffect, useState } from "react";
+import { RefreshCw, Sparkles, Download, ShieldAlert } from "lucide-react";
 import type { ChampionCatalogEntry, SanitizedChampSelect } from "../lib/types";
 import {
   askGeminiCoach,
+  getDraftInsights,
   getDraftRecommendations,
   getDynamicBuild,
   getLiveChampSelect,
   getPremadeTeamPlans,
-  importLolCoachRunes,
+  importFullLoadout,
+  triggerSnapshotSync,
+  type BuildOption,
   type DraftCandidate,
+  type DraftInsights,
   type DynamicBuildRecommendation,
+  type LoadoutAssets,
   type TeamDraftPlan,
 } from "../lib/tauri";
 import { resolveChampion, type ChampionIndex } from "../lib/champions";
 import { ChampionAvatar } from "../components/ChampionAvatar";
 
 interface DraftViewProps {
+  mode: "live" | "simulator";
   gameflowPhase: string;
+  liveSession: SanitizedChampSelect | null;
   championIndex: ChampionIndex;
+  loadoutAssets: LoadoutAssets | null;
 }
 
 const ROLES = ["TOP", "JUNGLE", "MIDDLE", "BOTTOM", "UTILITY"];
 
-export function DraftView({ gameflowPhase, championIndex }: DraftViewProps) {
-  const [session, setSession] = useState<SanitizedChampSelect | null>(null);
-  const [role, setRole] = useState("MIDDLE");
+export function DraftView({
+  mode,
+  gameflowPhase,
+  liveSession,
+  championIndex,
+  loadoutAssets,
+}: DraftViewProps) {
+  const [session, setSession] = useState<SanitizedChampSelect | null>(liveSession);
+  const [role, setRole] = useState(liveSession?.assigned_position || "MIDDLE");
   const [analyzedRole, setAnalyzedRole] = useState<string | null>(null);
   const [candidates, setCandidates] = useState<DraftCandidate[]>([]);
+  const [insights, setInsights] = useState<DraftInsights | null>(null);
   const [teamPlans, setTeamPlans] = useState<TeamDraftPlan[]>([]);
   const [selectedBuild, setSelectedBuild] = useState<DynamicBuildRecommendation | null>(null);
   const [aiNote, setAiNote] = useState<string | null>(null);
   const [status, setStatus] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+  const [importingOpt, setImportingOpt] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  const resolveChamp = (id: number, keyOrName?: string): ChampionCatalogEntry | null =>
-    resolveChampion(championIndex, id, keyOrName);
+  const resolveChamp = useCallback(
+    (id: number, keyOrName?: string): ChampionCatalogEntry | null =>
+      resolveChampion(championIndex, id, keyOrName),
+    [championIndex]
+  );
 
-  async function refresh(overrideRole?: string) {
-    setLoading(true);
-    setError(null);
-    setStatus(null);
-    try {
-      const data = await getLiveChampSelect();
-      setSession(data);
-      const effectiveRole = overrideRole || data?.assigned_position || role;
-      setRole(effectiveRole);
-      const allies: Array<[number, string]> = (data?.my_team ?? [])
-        .filter((s) => !s.is_local_player && s.champion_id > 0)
-        .map((s) => [s.champion_id, s.assigned_position]);
-      const enemies: Array<[number, string]> = (data?.their_team ?? [])
-        .filter((s) => s.champion_id > 0)
-        .map((s) => [s.champion_id, s.assigned_position]);
-      const bans = [...(data?.ally_bans ?? []), ...(data?.enemy_bans ?? [])];
-      let recs: DraftCandidate[];
+  const runAnalysis = useCallback(
+    async (activeSession: SanitizedChampSelect | null, overrideRole?: string) => {
+      setLoading(true);
+      setError(null);
       try {
-        recs = await getDraftRecommendations(effectiveRole, allies, enemies, bans);
-      } catch (firstErr) {
-        if (String(firstErr).includes("snapshot")) {
-          setStatus("No había snapshot local; buscando última versión en GitHub...");
-          const syncRes = await (await import("../lib/tauri")).triggerSnapshotSync();
-          if (syncRes.status === "Updated" || syncRes.status === "UpToDate") {
-            setStatus(`Snapshot listo (${syncRes.meta?.patch ?? "ok"}). Calculando draft...`);
-            recs = await getDraftRecommendations(effectiveRole, allies, enemies, bans);
-          } else {
-            setStatus(null);
-            throw new Error(
-              "Aún no hay snapshot publicado o no se pudo descargar. Revisa Ajustes → Actualizar snapshot en unos minutos (el workflow diario de GitHub lo publica en 'snapshot-latest')."
-            );
-          }
-        } else {
-          throw firstErr;
-        }
-      }
-      setCandidates(recs);
-      setAnalyzedRole(effectiveRole);
-      setSelectedBuild(null);
+        const effectiveRole =
+          overrideRole || activeSession?.assigned_position || role;
+        setRole(effectiveRole);
 
-      const premades = (data?.my_team ?? []).filter(
-        (s) => s.premade_riot_id || s.is_local_player
-      );
-      if (premades.length >= 2 && data) {
-        const plans = await getPremadeTeamPlans(
-          premades.map((s) => ({
-            riot_id: s.is_local_player ? "Tú" : s.premade_riot_id ?? s.label,
-            role: s.assigned_position || effectiveRole,
-            mastery: {},
-          })),
-          allies,
-          enemies,
-          bans
+        const allies: Array<[number, string]> = (activeSession?.my_team ?? [])
+          .filter((s) => !s.is_local_player && s.champion_id > 0)
+          .map((s) => [s.champion_id, s.assigned_position]);
+        const allAllyIds = (activeSession?.my_team ?? [])
+          .map((s) => s.champion_id)
+          .filter((id) => id > 0);
+        const enemies: Array<[number, string]> = (activeSession?.their_team ?? [])
+          .filter((s) => s.champion_id > 0)
+          .map((s) => [s.champion_id, s.assigned_position]);
+        const allEnemyIds = enemies.map(([id]) => id);
+        const bans = [
+          ...(activeSession?.ally_bans ?? []),
+          ...(activeSession?.enemy_bans ?? []),
+        ];
+
+        let recs: DraftCandidate[];
+        try {
+          recs = await getDraftRecommendations(effectiveRole, allies, enemies, bans);
+        } catch (firstErr) {
+          if (String(firstErr).includes("snapshot")) {
+            setStatus("Buscando último snapshot en GitHub...");
+            const syncRes = await triggerSnapshotSync();
+            if (syncRes.status === "Updated" || syncRes.status === "UpToDate") {
+              setStatus(`Snapshot listo (${syncRes.meta?.patch ?? "ok"}).`);
+              recs = await getDraftRecommendations(effectiveRole, allies, enemies, bans);
+            } else {
+              throw new Error(
+                "Aún no hay snapshot local. Revisa Ajustes → Actualizar snapshot."
+              );
+            }
+          } else {
+            throw firstErr;
+          }
+        }
+        setCandidates(recs);
+        setAnalyzedRole(effectiveRole);
+
+        const ins = await getDraftInsights(allAllyIds, allEnemyIds, bans, effectiveRole);
+        setInsights(ins);
+
+        const localPick = activeSession?.my_team.find((s) => s.is_local_player)?.champion_id ?? 0;
+        const laneEnemy =
+          activeSession?.their_team.find((s) => s.assigned_position === effectiveRole)
+            ?.champion_id ?? null;
+        if (localPick > 0) {
+          const build = await getDynamicBuild(
+            localPick,
+            effectiveRole,
+            laneEnemy || null,
+            allEnemyIds
+          );
+          setSelectedBuild(build);
+        }
+
+        const premades = (activeSession?.my_team ?? []).filter(
+          (s) => s.premade_riot_id || s.is_local_player
         );
-        setTeamPlans(plans);
-      } else {
-        setTeamPlans([]);
+        if (premades.length >= 2 && activeSession) {
+          const plans = await getPremadeTeamPlans(
+            premades.map((s) => ({
+              riot_id: s.is_local_player ? "Tú" : s.premade_riot_id ?? s.label,
+              role: s.assigned_position || effectiveRole,
+              mastery: {},
+            })),
+            allies,
+            enemies,
+            bans
+          );
+          setTeamPlans(plans);
+        } else {
+          setTeamPlans([]);
+        }
+      } catch (err) {
+        setError(String(err));
+      } finally {
+        setLoading(false);
       }
-    } catch (err) {
-      setError(String(err));
-    } finally {
-      setLoading(false);
+    },
+    [role]
+  );
+
+  // Sync automatically whenever the live LCU champ-select session changes.
+  useEffect(() => {
+    if (mode === "live" && liveSession) {
+      setSession(liveSession);
+      void runAnalysis(liveSession, liveSession.assigned_position || undefined);
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mode, liveSession]);
+
+  async function handleManualRefresh(nextRole?: string) {
+    setStatus(null);
+    const current = mode === "live" ? await getLiveChampSelect().catch(() => null) : null;
+    if (mode === "live") setSession(current);
+    await runAnalysis(current, nextRole ?? role);
   }
 
   async function handleInspectBuild(cand: DraftCandidate) {
@@ -112,43 +172,61 @@ export function DraftView({ gameflowPhase, championIndex }: DraftViewProps) {
       const laneEnemy =
         session?.their_team.find((s) => s.assigned_position === role)?.champion_id ?? null;
       const build = await getDynamicBuild(cand.champ_id, role, laneEnemy || null, enemyTeamIds);
+      if (!build) {
+        setError(`Aún no hay suficientes partidas para builds de ${cand.name} en ${role}.`);
+      }
       setSelectedBuild(build);
     } catch (err) {
       setError(String(err));
     }
   }
 
-  async function handleImportRunes() {
+  async function handleImportOption(opt: BuildOption) {
     if (!selectedBuild) return;
+    setImportingOpt(opt.option_index);
     setError(null);
     setStatus(null);
     try {
-      const pages = JSON.parse(selectedBuild.rune_pages_json) as Array<{
-        runes?: {
-          primary_style?: number;
-          secondary_style?: number;
-          primary_perks?: number[];
-          secondary_perks?: number[];
-          stat_perks?: number[];
-        };
-      }>;
-      const first = pages[0]?.runes;
-      if (!first?.primary_style || !first.secondary_style) {
-        setError("Esta build no contiene una página de runas completa todavía.");
-        return;
-      }
-      const res = await importLolCoachRunes({
-        primary_style_id: first.primary_style,
-        sub_style_id: first.secondary_style,
-        selected_perk_ids: [
-          ...(first.primary_perks ?? []),
-          ...(first.secondary_perks ?? []),
-          ...(first.stat_perks ?? []),
-        ],
+      const champName = resolveChamp(selectedBuild.champ_id)?.name ?? `Champ #${selectedBuild.champ_id}`;
+      const runesPayload = opt.runes
+        ? {
+            primary_style_id: opt.runes.primary_style,
+            sub_style_id: opt.runes.secondary_style,
+            selected_perk_ids: [
+              ...opt.runes.primary_perks,
+              ...opt.runes.secondary_perks,
+              ...opt.runes.stat_perks,
+            ],
+          }
+        : null;
+      const spellsPayload: [number, number] | null =
+        opt.spells.length >= 2 ? [opt.spells[0], opt.spells[1]] : null;
+      const itemSetPayload =
+        opt.core_items.length > 0 || opt.situational_items.length > 0
+          ? {
+              champ_id: selectedBuild.champ_id,
+              title: `LoL AI Coach · ${champName} (${opt.label})`,
+              core_items: opt.core_items,
+              situational_items: opt.situational_items,
+            }
+          : null;
+
+      const res = await importFullLoadout({
+        runes: runesPayload,
+        spells: spellsPayload,
+        itemSet: itemSetPayload,
       });
-      setStatus(`Página '${res.page_name}' (${res.action}) lista en tu cliente de LoL.`);
+
+      const okParts = [res.runes, res.spells, res.item_set].filter(Boolean);
+      const msg =
+        okParts.length > 0
+          ? `Opción #${opt.option_index} importada: ${okParts.join(" · ")}`
+          : "No se pudo importar ningún elemento.";
+      setStatus(res.warnings.length > 0 ? `${msg} (${res.warnings.join(" | ")})` : msg);
     } catch (err) {
       setError(String(err));
+    } finally {
+      setImportingOpt(null);
     }
   }
 
@@ -158,7 +236,9 @@ export function DraftView({ gameflowPhase, championIndex }: DraftViewProps) {
     setError(null);
     try {
       const reply = await askGeminiCoach("draft", {
-        role,
+        role: analyzedRole ?? role,
+        win_prob: insights?.estimated_win_prob,
+        alerts: insights?.alerts ?? [],
         top_candidates: candidates.slice(0, 3),
         build_notes: selectedBuild?.situational_notes ?? [],
       });
@@ -171,15 +251,36 @@ export function DraftView({ gameflowPhase, championIndex }: DraftViewProps) {
   }
 
   const buildChamp = selectedBuild ? resolveChamp(selectedBuild.champ_id) : null;
+  const allyTotal = Math.max(
+    1,
+    (insights?.ally_profile.ap ?? 0) +
+      (insights?.ally_profile.ad ?? 0) +
+      (insights?.ally_profile.hybrid ?? 0)
+  );
+  const enemyTotal = Math.max(
+    1,
+    (insights?.enemy_profile.ap ?? 0) +
+      (insights?.enemy_profile.ad ?? 0) +
+      (insights?.enemy_profile.hybrid ?? 0)
+  );
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 20 }}>
+    <div style={{ display: "flex", flexDirection: "column", gap: 18 }}>
       <div className="panel-header" style={{ marginBottom: 0 }}>
         <div>
-          <h1>Draft y builds</h1>
+          <h1 style={{ display: "flex", alignItems: "center", gap: 10 }}>
+            {mode === "live" ? "Draft en vivo" : "Simulador y Builds"}
+            {mode === "live" && (
+              <span className="status-pill live mono" style={{ fontSize: 11 }}>
+                <span className="dot live" />
+                EN VIVO · Auto-sync
+              </span>
+            )}
+          </h1>
           <p className="muted" style={{ margin: "4px 0 0" }}>
-            Estado actual: <span className="mono">{gameflowPhase}</span>. Funciona en vivo con LCU o
-            como simulador por rol cuando el cliente está cerrado.
+            {mode === "live"
+              ? "Detecta automáticamente bans, picks y tu rol en el cliente de LoL y recalcula al instante."
+              : `Estado del cliente: ${gameflowPhase}. Consulta tier/builds por rol o importa runas e ítems fuera de partida.`}
           </p>
         </div>
         <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
@@ -189,9 +290,7 @@ export function DraftView({ gameflowPhase, championIndex }: DraftViewProps) {
             onChange={(e) => {
               const nextRole = e.target.value;
               setRole(nextRole);
-              if (candidates.length > 0) {
-                void refresh(nextRole);
-              }
+              void handleManualRefresh(nextRole);
             }}
           >
             {ROLES.map((r) => (
@@ -203,11 +302,11 @@ export function DraftView({ gameflowPhase, championIndex }: DraftViewProps) {
           <button
             type="button"
             className="btn btn-primary btn-glow"
-            onClick={() => void refresh(role)}
+            onClick={() => void handleManualRefresh(role)}
             disabled={loading}
           >
             <RefreshCw size={15} />
-            {loading ? "Calculando..." : "Analizar draft"}
+            {loading ? "Calculando..." : "Analizar"}
           </button>
           {candidates.length > 0 && (
             <button type="button" className="btn" onClick={handleExplainWithAi} disabled={loading}>
@@ -219,15 +318,200 @@ export function DraftView({ gameflowPhase, championIndex }: DraftViewProps) {
       </div>
 
       {error && (
-        <div className="banner">
+        <div className="banner" style={{ marginBottom: 0 }}>
           <span>{error}</span>
         </div>
       )}
       {status && (
-        <div className="panel" style={{ padding: "10px 14px", borderColor: "oklch(38% 0.09 152)" }}>
+        <div
+          className="panel"
+          style={{ padding: "10px 14px", borderColor: "oklch(38% 0.09 152)" }}
+        >
           <span style={{ color: "var(--live)" }}>{status}</span>
         </div>
       )}
+
+      {/* iTero-style Live Composition Insights Strip */}
+      {insights && (
+        <section className="panel view-enter">
+          <div className="insights-grid">
+            <div>
+              <span className="stat-label">Probabilidad estimada</span>
+              <div className="stat-value mono" style={{ color: "var(--accent)", fontSize: 26 }}>
+                {insights.estimated_win_prob}%
+              </div>
+              <span className="subtle" style={{ fontSize: 11 }}>
+                Basada en matchups y balance AD/AP
+              </span>
+            </div>
+
+            <div>
+              <span className="stat-label">Daño aliado (Frontline: {insights.ally_profile.frontline})</span>
+              <div className="dmg-bar">
+                <div
+                  className="dmg-seg-ad"
+                  style={{ width: `${(insights.ally_profile.ad / allyTotal) * 100}%` }}
+                />
+                <div
+                  className="dmg-seg-ap"
+                  style={{ width: `${(insights.ally_profile.ap / allyTotal) * 100}%` }}
+                />
+                <div
+                  className="dmg-seg-hyb"
+                  style={{ width: `${(insights.ally_profile.hybrid / allyTotal) * 100}%` }}
+                />
+              </div>
+              <span className="mono subtle" style={{ fontSize: 11 }}>
+                AD {insights.ally_profile.ad} · AP {insights.ally_profile.ap} · HYB{" "}
+                {insights.ally_profile.hybrid}
+              </span>
+            </div>
+
+            <div>
+              <span className="stat-label">Daño rival (Frontline: {insights.enemy_profile.frontline})</span>
+              <div className="dmg-bar">
+                <div
+                  className="dmg-seg-ad"
+                  style={{ width: `${(insights.enemy_profile.ad / enemyTotal) * 100}%` }}
+                />
+                <div
+                  className="dmg-seg-ap"
+                  style={{ width: `${(insights.enemy_profile.ap / enemyTotal) * 100}%` }}
+                />
+                <div
+                  className="dmg-seg-hyb"
+                  style={{ width: `${(insights.enemy_profile.hybrid / enemyTotal) * 100}%` }}
+                />
+              </div>
+              <span className="mono subtle" style={{ fontSize: 11 }}>
+                AD {insights.enemy_profile.ad} · AP {insights.enemy_profile.ap} · HYB{" "}
+                {insights.enemy_profile.hybrid}
+              </span>
+            </div>
+
+            <div>
+              <span className="stat-label">Smart Bans ({analyzedRole ?? role})</span>
+              <div style={{ display: "flex", gap: 6, marginTop: 6, flexWrap: "wrap" }}>
+                {insights.suggested_bans.length === 0 ? (
+                  <span className="subtle" style={{ fontSize: 12 }}>Sin bans sugeridos</span>
+                ) : (
+                  insights.suggested_bans.map((cid) => (
+                    <ChampionAvatar
+                      key={cid}
+                      champion={resolveChamp(cid)}
+                      size={30}
+                      ring="danger"
+                    />
+                  ))
+                )}
+              </div>
+            </div>
+          </div>
+
+          {insights.alerts.length > 0 && (
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 12 }}>
+              {insights.alerts.map((al) => (
+                <span key={al} className="status-pill warn" style={{ fontSize: 12 }}>
+                  <ShieldAlert size={13} />
+                  {al}
+                </span>
+              ))}
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* Live Teams View */}
+      {session && (
+        <div className="grid-2 view-enter">
+          <section className="panel">
+            <div className="panel-header">
+              <h3>Tu equipo (LCU)</h3>
+              <span className="mono subtle" style={{ fontSize: 12 }}>
+                Rol: {session.assigned_position || "—"}
+              </span>
+            </div>
+            <table className="table-clean">
+              <thead>
+                <tr>
+                  <th>Jugador</th>
+                  <th>Rol</th>
+                  <th>Campeón</th>
+                </tr>
+              </thead>
+              <tbody>
+                {session.my_team.map((slot) => {
+                  const ch = slot.champion_id > 0 ? resolveChamp(slot.champion_id) : null;
+                  return (
+                    <tr key={slot.cell_id}>
+                      <td>
+                        {slot.premade_riot_id ? (
+                          <strong style={{ color: "var(--accent)" }}>{slot.premade_riot_id}</strong>
+                        ) : (
+                          slot.label
+                        )}
+                      </td>
+                      <td className="mono muted">{slot.assigned_position || "—"}</td>
+                      <td>
+                        {slot.champion_id > 0 ? (
+                          <div className="champ-cell">
+                            <ChampionAvatar
+                              champion={ch}
+                              size={30}
+                              ring={slot.is_local_player ? "accent" : "live"}
+                            />
+                            <strong>{ch?.name ?? `#${slot.champion_id}`}</strong>
+                          </div>
+                        ) : (
+                          <span className="subtle">Eligiendo...</span>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </section>
+
+          <section className="panel">
+            <div className="panel-header">
+              <h3>Equipo rival</h3>
+              <span className="mono subtle" style={{ fontSize: 12 }}>
+                Bans: {session.enemy_bans.length}
+              </span>
+            </div>
+            <table className="table-clean">
+              <thead>
+                <tr>
+                  <th>Slot</th>
+                  <th>Campeón</th>
+                </tr>
+              </thead>
+              <tbody>
+                {session.their_team.map((slot) => {
+                  const ch = slot.champion_id > 0 ? resolveChamp(slot.champion_id) : null;
+                  return (
+                    <tr key={slot.cell_id}>
+                      <td>{slot.label}</td>
+                      <td>
+                        {slot.champion_id > 0 ? (
+                          <div className="champ-cell">
+                            <ChampionAvatar champion={ch} size={30} ring="danger" />
+                            <strong>{ch?.name ?? `#${slot.champion_id}`}</strong>
+                          </div>
+                        ) : (
+                          <span className="subtle">Eligiendo...</span>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </section>
+        </div>
+      )}
+
       {aiNote && (
         <section className="panel view-enter">
           <div className="panel-header">
@@ -237,12 +521,180 @@ export function DraftView({ gameflowPhase, championIndex }: DraftViewProps) {
         </section>
       )}
 
+      {/* 3 Top Build & Rune Options with Item/Rune/Spell Icons + 1-Click Full Import */}
+      {selectedBuild && (
+        <section className="panel view-enter">
+          <div className="build-splash-banner" style={{ marginBottom: 14 }}>
+            {buildChamp && (
+              <div
+                className="build-splash-bg"
+                style={{ backgroundImage: `url(${buildChamp.splash_url})` }}
+              />
+            )}
+            <div className="build-splash-content">
+              <div className="champ-cell">
+                <ChampionAvatar champion={buildChamp} size={52} ring="accent" />
+                <div>
+                  <h3>
+                    3 Opciones Top · {buildChamp?.name ?? `Champ #${selectedBuild.champ_id}`} (
+                    {selectedBuild.role})
+                  </h3>
+                  <span className="subtle mono" style={{ fontSize: 12 }}>
+                    {selectedBuild.source_scope} · {selectedBuild.winrate}% WR ({selectedBuild.games}{" "}
+                    partidas)
+                  </span>
+                </div>
+              </div>
+              <button type="button" className="btn" onClick={() => setSelectedBuild(null)}>
+                Cerrar
+              </button>
+            </div>
+          </div>
+
+          {selectedBuild.situational_notes.length > 0 && (
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 14 }}>
+              {selectedBuild.situational_notes.map((n) => (
+                <span key={n} className="status-pill warn" style={{ fontSize: 12 }}>
+                  {n}
+                </span>
+              ))}
+            </div>
+          )}
+
+          <div className="build-options-grid">
+            {selectedBuild.options.map((opt) => (
+              <article key={opt.option_index} className="build-option-card">
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline" }}>
+                  <div>
+                    <span className="mono subtle" style={{ fontSize: 11 }}>
+                      OPCIÓN #{opt.option_index}
+                    </span>
+                    <h4 style={{ marginTop: 2 }}>{opt.label}</h4>
+                  </div>
+                  <span className="mono" style={{ color: "var(--live)", fontWeight: 600 }}>
+                    {opt.winrate}% WR
+                  </span>
+                </div>
+
+                {/* Summoner spells */}
+                {opt.spells.length > 0 && (
+                  <div className="asset-row">
+                    <span className="asset-label">Hechizos</span>
+                    <div className="asset-icons">
+                      {opt.spells.map((sid) => {
+                        const sp = loadoutAssets?.spells[sid];
+                        return (
+                          <img
+                            key={sid}
+                            className="asset-icon"
+                            src={sp?.icon_url}
+                            alt={sp?.name ?? `Spell ${sid}`}
+                            title={sp?.name ?? `Spell ${sid}`}
+                          />
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {/* Runes */}
+                {opt.runes && (
+                  <div className="asset-row">
+                    <span className="asset-label">Runas</span>
+                    <div className="asset-icons">
+                      {[...opt.runes.primary_perks, ...opt.runes.secondary_perks].map((rid) => {
+                        const rn = loadoutAssets?.runes[rid];
+                        return rn ? (
+                          <img
+                            key={rid}
+                            className="asset-icon rune-icon"
+                            src={rn.icon_url}
+                            alt={rn.name}
+                            title={rn.name}
+                          />
+                        ) : (
+                          <span key={rid} className="asset-chip mono">
+                            {rid}
+                          </span>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {/* Core Items */}
+                {opt.core_items.length > 0 && (
+                  <div className="asset-row">
+                    <span className="asset-label">Core</span>
+                    <div className="asset-icons">
+                      {opt.core_items.map((iid) => {
+                        const it = loadoutAssets?.items[iid];
+                        return (
+                          <img
+                            key={iid}
+                            className="asset-icon"
+                            src={
+                              it?.icon_url ??
+                              `https://ddragon.leagueoflegends.com/cdn/${loadoutAssets?.patch ?? "16.24.1"}/img/item/${iid}.png`
+                            }
+                            alt={it?.name ?? `Item ${iid}`}
+                            title={it?.name ?? `Item ${iid}`}
+                          />
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {/* Situational Items */}
+                {opt.situational_items.length > 0 && (
+                  <div className="asset-row">
+                    <span className="asset-label">Situacional</span>
+                    <div className="asset-icons">
+                      {opt.situational_items.map((iid) => {
+                        const it = loadoutAssets?.items[iid];
+                        return (
+                          <img
+                            key={iid}
+                            className="asset-icon"
+                            src={
+                              it?.icon_url ??
+                              `https://ddragon.leagueoflegends.com/cdn/${loadoutAssets?.patch ?? "16.24.1"}/img/item/${iid}.png`
+                            }
+                            alt={it?.name ?? `Item ${iid}`}
+                            title={it?.name ?? `Item ${iid}`}
+                          />
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                <button
+                  type="button"
+                  className={`btn ${opt.option_index === 1 ? "btn-primary btn-glow" : ""}`}
+                  style={{ width: "100%", marginTop: "auto" }}
+                  disabled={importingOpt === opt.option_index}
+                  onClick={() => void handleImportOption(opt)}
+                >
+                  <Download size={14} />
+                  {importingOpt === opt.option_index
+                    ? "Importando..."
+                    : "Importar Runas + Ítems + Hechizos"}
+                </button>
+              </article>
+            ))}
+          </div>
+        </section>
+      )}
+
+      {/* Ranked Pick Recommendations */}
       {candidates.length > 0 && (
         <section className="panel view-enter">
           <div className="panel-header">
             <h3>Top recomendaciones ({analyzedRole ?? role})</h3>
             <span className="subtle mono" style={{ fontSize: 12 }}>
-              Empirical-Bayes · Pro + High-Elo + Personal
+              Empirical-Bayes · KR/EUW Master+ + Pro + Personal
             </span>
           </div>
           <table className="table-clean">
@@ -281,7 +733,10 @@ export function DraftView({ gameflowPhase, championIndex }: DraftViewProps) {
                     </td>
                     <td className="mono" style={{ color: "var(--accent)", fontWeight: 600 }}>
                       <span className="score-bar">
-                        <span className="score-bar-fill" style={{ width: `${Math.min(100, c.total_score)}%` }} />
+                        <span
+                          className="score-bar-fill"
+                          style={{ width: `${Math.min(100, c.total_score)}%` }}
+                        />
                       </span>
                       {c.total_score}
                     </td>
@@ -293,8 +748,8 @@ export function DraftView({ gameflowPhase, championIndex }: DraftViewProps) {
                       {c.confidence} ({c.games_sample})
                     </td>
                     <td>
-                      <button type="button" className="btn" onClick={() => handleInspectBuild(c)}>
-                        Ver build
+                      <button type="button" className="btn" onClick={() => void handleInspectBuild(c)}>
+                        Ver 3 builds
                       </button>
                     </td>
                   </tr>
@@ -349,124 +804,6 @@ export function DraftView({ gameflowPhase, championIndex }: DraftViewProps) {
             ))}
           </div>
         </section>
-      )}
-
-      {selectedBuild && (
-        <section className="build-splash-banner view-enter">
-          {buildChamp && (
-            <div
-              className="build-splash-bg"
-              style={{ backgroundImage: `url(${buildChamp.splash_url})` }}
-            />
-          )}
-          <div className="build-splash-content">
-            <div className="champ-cell">
-              <ChampionAvatar champion={buildChamp} size={52} ring="accent" />
-              <div>
-                <h3>Build dinámica · {buildChamp?.name ?? `Champ #${selectedBuild.champ_id}`}</h3>
-                <span className="subtle mono" style={{ fontSize: 12 }}>
-                  {selectedBuild.source_scope} · {selectedBuild.winrate}% WR ({selectedBuild.games} partidas)
-                </span>
-                {selectedBuild.situational_notes.length > 0 && (
-                  <ul style={{ margin: "6px 0 0 16px", padding: 0, fontSize: 12 }}>
-                    {selectedBuild.situational_notes.map((n) => (
-                      <li key={n}>{n}</li>
-                    ))}
-                  </ul>
-                )}
-              </div>
-            </div>
-            <button type="button" className="btn btn-primary btn-glow" onClick={handleImportRunes}>
-              Importar runas a LoLCoach
-            </button>
-          </div>
-        </section>
-      )}
-
-      {session && (
-        <div className="grid-2 view-enter">
-          <section className="panel">
-            <div className="panel-header">
-              <h3>Tu equipo (LCU)</h3>
-              <span className="mono subtle" style={{ fontSize: 12 }}>
-                Rol: {session.assigned_position || "—"}
-              </span>
-            </div>
-            <table className="table-clean">
-              <thead>
-                <tr>
-                  <th>Jugador</th>
-                  <th>Rol</th>
-                  <th>Campeón</th>
-                </tr>
-              </thead>
-              <tbody>
-                {session.my_team.map((slot) => {
-                  const ch = slot.champion_id > 0 ? resolveChamp(slot.champion_id) : null;
-                  return (
-                    <tr key={slot.cell_id}>
-                      <td>
-                        {slot.premade_riot_id ? (
-                          <strong style={{ color: "var(--accent)" }}>{slot.premade_riot_id}</strong>
-                        ) : (
-                          slot.label
-                        )}
-                      </td>
-                      <td className="mono muted">{slot.assigned_position || "—"}</td>
-                      <td>
-                        {slot.champion_id > 0 ? (
-                          <div className="champ-cell">
-                            <ChampionAvatar champion={ch} size={28} />
-                            <span>{ch?.name ?? `#${slot.champion_id}`}</span>
-                          </div>
-                        ) : (
-                          <span className="subtle">Eligiendo...</span>
-                        )}
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </section>
-
-          <section className="panel">
-            <div className="panel-header">
-              <h3>Equipo rival</h3>
-              <span className="mono subtle" style={{ fontSize: 12 }}>
-                Bans: {session.enemy_bans.length}
-              </span>
-            </div>
-            <table className="table-clean">
-              <thead>
-                <tr>
-                  <th>Slot</th>
-                  <th>Campeón</th>
-                </tr>
-              </thead>
-              <tbody>
-                {session.their_team.map((slot) => {
-                  const ch = slot.champion_id > 0 ? resolveChamp(slot.champion_id) : null;
-                  return (
-                    <tr key={slot.cell_id}>
-                      <td>{slot.label}</td>
-                      <td>
-                        {slot.champion_id > 0 ? (
-                          <div className="champ-cell">
-                            <ChampionAvatar champion={ch} size={28} />
-                            <span>{ch?.name ?? `#${slot.champion_id}`}</span>
-                          </div>
-                        ) : (
-                          <span className="subtle">Eligiendo...</span>
-                        )}
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </section>
-        </div>
       )}
     </div>
   );

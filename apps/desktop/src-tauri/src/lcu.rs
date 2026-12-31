@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 pub const DEDICATED_RUNE_PAGE_NAME: &str = "LoLCoach";
+pub const DEDICATED_ITEM_SET_UID: &str = "LOL_LOLCOACH_ACTIVE";
 
 #[derive(Debug, Error)]
 pub enum LcuError {
@@ -55,6 +56,10 @@ impl LockfileInfo {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LcuSummoner {
     pub puuid: String,
+    #[serde(default)]
+    pub summoner_id: i64,
+    #[serde(default)]
+    pub account_id: i64,
     pub game_name: String,
     pub tag_line: String,
     pub profile_icon_id: i64,
@@ -140,6 +145,22 @@ pub struct RuneImportOutcome {
     pub action: String,
     pub page_name: String,
     pub page_id: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ItemSetPayload {
+    pub champ_id: i64,
+    pub title: String,
+    pub core_items: Vec<i64>,
+    pub situational_items: Vec<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FullLoadoutOutcome {
+    pub runes: Option<String>,
+    pub spells: Option<String>,
+    pub item_set: Option<String>,
+    pub warnings: Vec<String>,
 }
 
 pub fn default_lockfile_paths() -> Vec<PathBuf> {
@@ -389,6 +410,14 @@ impl LcuClient {
         }
         Ok(LcuSummoner {
             puuid,
+            summoner_id: raw
+                .get("summonerId")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0),
+            account_id: raw
+                .get("accountId")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0),
             game_name: raw
                 .get("gameName")
                 .or_else(|| raw.get("displayName"))
@@ -525,6 +554,108 @@ impl LcuClient {
                 })
             }
         }
+    }
+
+    pub async fn set_summoner_spells(&self, spell1_id: i64, spell2_id: i64) -> Result<(), LcuError> {
+        let body = serde_json::json!({
+            "spell1Id": spell1_id,
+            "spell2Id": spell2_id
+        });
+        let resp = self
+            .http
+            .patch(self.url("/lol-champ-select/v1/session/my-selection")?)
+            .header("Authorization", self.info.auth_header())
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| LcuError::Http(e.to_string()))?;
+        if !resp.status().is_success() {
+            return Err(LcuError::Status(resp.status().as_u16()));
+        }
+        Ok(())
+    }
+
+    /// Replaces only the dedicated `LOL_LOLCOACH_ACTIVE` item set in the League client shop,
+    /// leaving all user-created custom item sets completely untouched.
+    pub async fn import_item_set(&self, payload: &ItemSetPayload) -> Result<String, LcuError> {
+        let summoner = self.get_current_summoner().await?;
+        if summoner.summoner_id <= 0 {
+            return Err(LcuError::NotRunning);
+        }
+        let path = format!("/lol-item-sets/v1/item-sets/{}/sets", summoner.summoner_id);
+        let existing = self.get_json(&path).await?;
+        let mut container = if existing.is_object() {
+            existing
+        } else {
+            serde_json::json!({
+                "accountId": summoner.account_id,
+                "itemSets": []
+            })
+        };
+
+        let mut blocks = Vec::new();
+        if !payload.core_items.is_empty() {
+            blocks.push(serde_json::json!({
+                "type": "Core Build (LoL AI Coach)",
+                "items": payload
+                    .core_items
+                    .iter()
+                    .filter(|&&id| id > 0)
+                    .map(|id| serde_json::json!({ "id": id.to_string(), "count": 1 }))
+                    .collect::<Vec<_>>()
+            }));
+        }
+        if !payload.situational_items.is_empty() {
+            blocks.push(serde_json::json!({
+                "type": "Situacionales / Matchup",
+                "items": payload
+                    .situational_items
+                    .iter()
+                    .filter(|&&id| id > 0)
+                    .map(|id| serde_json::json!({ "id": id.to_string(), "count": 1 }))
+                    .collect::<Vec<_>>()
+            }));
+        }
+
+        let new_set = serde_json::json!({
+            "uid": DEDICATED_ITEM_SET_UID,
+            "title": payload.title,
+            "type": "custom",
+            "sortrank": 0,
+            "priority": true,
+            "isGlobalForMaps": false,
+            "isGlobalForChampions": false,
+            "associatedMaps": [11],
+            "associatedChampions": [payload.champ_id],
+            "blocks": blocks
+        });
+
+        let mut sets: Vec<serde_json::Value> = container
+            .get("itemSets")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|s| s.get("uid").and_then(|v| v.as_str()) != Some(DEDICATED_ITEM_SET_UID))
+            .collect();
+        sets.insert(0, new_set);
+
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        container["timestamp"] = serde_json::json!(now_ms);
+        container["itemSets"] = serde_json::Value::Array(sets);
+
+        let resp = self
+            .http
+            .put(self.url(&path)?)
+            .header("Authorization", self.info.auth_header())
+            .json(&container)
+            .send()
+            .await
+            .map_err(|e| LcuError::Http(e.to_string()))?;
+        if !resp.status().is_success() {
+            return Err(LcuError::Status(resp.status().as_u16()));
+        }
+        Ok(payload.title.clone())
     }
 }
 

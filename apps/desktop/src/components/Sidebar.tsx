@@ -1,21 +1,15 @@
-import { Home, Swords, Users, Settings } from "lucide-react";
+import { Home, Swords, Radio, Users, Settings } from "lucide-react";
 
-export type NavTab = "home" | "draft" | "friends" | "settings";
+export type NavTab = "home" | "live-draft" | "draft" | "friends" | "settings";
 
 interface SidebarProps {
   active: NavTab;
   onSelect: (tab: NavTab) => void;
   patchLabel: string;
+  liveDraftActive: boolean;
 }
 
-const ITEMS: Array<{ id: NavTab; label: string; icon: typeof Home }> = [
-  { id: "home", label: "Resumen", icon: Home },
-  { id: "draft", label: "Draft en vivo", icon: Swords },
-  { id: "friends", label: "Amigos Flex", icon: Users },
-  { id: "settings", label: "Ajustes", icon: Settings },
-];
-
-export function Sidebar({ active, onSelect, patchLabel }: SidebarProps) {
+export function Sidebar({ active, onSelect, patchLabel, liveDraftActive }: SidebarProps) {
   return (
     <aside className="sidebar">
       <div>
@@ -27,17 +21,53 @@ export function Sidebar({ active, onSelect, patchLabel }: SidebarProps) {
           </div>
         </div>
         <nav className="nav-list" aria-label="Navegación principal">
-          {ITEMS.map(({ id, label, icon: Icon }) => (
+          <button
+            type="button"
+            className={`nav-item ${active === "home" ? "active" : ""}`}
+            onClick={() => onSelect("home")}
+          >
+            <Home size={17} />
+            <span>Resumen</span>
+          </button>
+
+          {liveDraftActive && (
             <button
-              key={id}
               type="button"
-              className={`nav-item ${active === id ? "active" : ""}`}
-              onClick={() => onSelect(id)}
+              className={`nav-item nav-live ${active === "live-draft" ? "active" : ""}`}
+              onClick={() => onSelect("live-draft")}
             >
-              <Icon size={17} />
-              <span>{label}</span>
+              <Radio size={17} />
+              <span>Draft en vivo</span>
+              <span className="dot live" style={{ marginLeft: "auto" }} />
             </button>
-          ))}
+          )}
+
+          <button
+            type="button"
+            className={`nav-item ${active === "draft" ? "active" : ""}`}
+            onClick={() => onSelect("draft")}
+          >
+            <Swords size={17} />
+            <span>Simulador / Builds</span>
+          </button>
+
+          <button
+            type="button"
+            className={`nav-item ${active === "friends" ? "active" : ""}`}
+            onClick={() => onSelect("friends")}
+          >
+            <Users size={17} />
+            <span>Amigos Flex</span>
+          </button>
+
+          <button
+            type="button"
+            className={`nav-item ${active === "settings" ? "active" : ""}`}
+            onClick={() => onSelect("settings")}
+          >
+            <Settings size={17} />
+            <span>Ajustes</span>
+          </button>
         </nav>
       </div>
       <div className="subtle" style={{ padding: "8px 10px", fontSize: 11 }}>

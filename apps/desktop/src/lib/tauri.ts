@@ -81,6 +81,27 @@ export interface DraftCandidate {
   games_sample: number;
 }
 
+export interface RunePageOption {
+  primary_style: number;
+  secondary_style: number;
+  primary_perks: number[];
+  secondary_perks: number[];
+  stat_perks: number[];
+  games: number;
+}
+
+export interface BuildOption {
+  option_index: number;
+  label: string;
+  source_scope: string;
+  games: number;
+  winrate: number;
+  runes: RunePageOption | null;
+  spells: number[];
+  core_items: number[];
+  situational_items: number[];
+}
+
 export interface DynamicBuildRecommendation {
   champ_id: number;
   role: string;
@@ -93,6 +114,42 @@ export interface DynamicBuildRecommendation {
   core_items_json: string;
   situational_items_json: string;
   situational_notes: string[];
+  options: BuildOption[];
+}
+
+export interface AssetEntry {
+  id: number;
+  name: string;
+  icon_url: string;
+}
+
+export interface LoadoutAssets {
+  patch: string;
+  items: Record<number, AssetEntry>;
+  runes: Record<number, AssetEntry>;
+  spells: Record<number, AssetEntry>;
+}
+
+export interface TeamDamageProfile {
+  ap: number;
+  ad: number;
+  hybrid: number;
+  frontline: number;
+}
+
+export interface DraftInsights {
+  ally_profile: TeamDamageProfile;
+  enemy_profile: TeamDamageProfile;
+  estimated_win_prob: number;
+  alerts: string[];
+  suggested_bans: number[];
+}
+
+export interface FullLoadoutOutcome {
+  runes: string | null;
+  spells: string | null;
+  item_set: string | null;
+  warnings: string[];
 }
 
 export interface PostGameReport {
@@ -205,6 +262,59 @@ export const getPremadeTeamPlans = (
 
 export const getChampionCatalog = () =>
   invoke<ChampionCatalogEntry[]>("get_champion_catalog");
+
+export const getLoadoutAssets = () =>
+  invoke<LoadoutAssets>("get_loadout_assets");
+
+export const getDraftInsights = (
+  allyIds: number[],
+  enemyIds: number[],
+  bannedIds: number[],
+  targetRole: string
+) =>
+  invoke<DraftInsights>("get_draft_insights", {
+    allyIds,
+    enemyIds,
+    bannedIds,
+    targetRole,
+  });
+
+export const importFullLoadout = (payload: {
+  runes?: {
+    primary_style_id: number;
+    sub_style_id: number;
+    selected_perk_ids: number[];
+  } | null;
+  spells?: [number, number] | null;
+  itemSet?: {
+    champ_id: number;
+    title: string;
+    core_items: number[];
+    situational_items: number[];
+  } | null;
+}) =>
+  invoke<FullLoadoutOutcome>("import_full_loadout", {
+    runes: payload.runes ?? null,
+    spells: payload.spells ?? null,
+    itemSet: payload.itemSet ?? null,
+  });
+
+export const onLcuPhaseChanged = (
+  handler: (phase: string) => void
+): Promise<UnlistenFn> =>
+  listen<string>("lcu-phase-changed", (ev) => handler(ev.payload));
+
+export const onChampSelectUpdated = (
+  handler: (session: SanitizedChampSelect | null) => void
+): Promise<UnlistenFn> =>
+  listen<SanitizedChampSelect | null>("lcu-champ-select-updated", (ev) =>
+    handler(ev.payload)
+  );
+
+export const onGameEnded = (
+  handler: (phase: string) => void
+): Promise<UnlistenFn> =>
+  listen<string>("lcu-game-ended", (ev) => handler(ev.payload));
 
 export const importLolCoachRunes = (payload: {
   primary_style_id: number;
