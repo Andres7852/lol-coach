@@ -29,7 +29,7 @@ impl Default for AppSettings {
             saved_riot_id: None,
             saved_puuid: None,
             snapshot_manifest_url:
-                "https://github.com/OWNER/lol-coach/releases/download/snapshot-latest/manifest.json"
+                "https://github.com/Andres7852/lol-coach/releases/download/snapshot-latest/manifest.json"
                     .to_string(),
             gemini_model: "gemini-2.5-flash".to_string(),
             onboarding_done: false,
