@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+
+# Secrets & local env
+.env
+.env.*
+*.key
+
+# Pipeline build outputs & rolling cache
+dist/
+cache/
+*.db
+*.db-wal
+*.db-shm
+*.zst
+
+# Superpowers SDD workspace
+.superpowers/
+
+# OS / Editor
+.DS_Store
+Thumbs.db

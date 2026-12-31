@@ -1,0 +1,27 @@
+primary_locale: "es_MX"
+fallback_locale: "en_US"
+
+global_high_elo_regions:
+  - "KR"
+  - "EUW1"
+
+local_region: "LA1"
+
+# Editable to match user and friends' current SoloQ/Flex rank brackets.
+local_benchmark_tiers:
+  - "EMERALD"
+  - "PLATINUM"
+  - "GOLD"
+
+pro_leagues:
+  - "LCK"
+  - "LPL"
+  - "LEC"
+  - "LTA North"
+  - "LTA South"
+  - "LCS"
+
+pro_lookback_days: 30
+max_matches_per_region_run: 150
+min_game_duration_sec: 300
+rolling_patches_to_keep: 2
