@@ -209,28 +209,38 @@ pub fn recommend_draft(conn: &Connection, input: &DraftInput) -> Vec<DraftCandid
         .filter_map(|(cid, _)| champs.get(cid))
         .collect();
 
-    // Load candidate pool stats for the target role (SoloQ high-Elo + Pro).
+    // Load candidate pool stats for the target role (SoloQ high-Elo KR/EUW1 + LA1 + Pro).
+    // Prefer GLOBAL_HIGH (KR/EUW1 Master+) and Pro for meta strength; keep LA1 only when global sample is absent.
     let mut role_stats: HashMap<i64, (i64, i64, i64, i64)> = HashMap::new(); // (sq_g, sq_w, pro_g, pro_w)
+    let mut global_seen: HashSet<i64> = HashSet::new();
     if let Ok(mut stmt) = conn.prepare(
-        "SELECT champ_id, source, SUM(games), SUM(wins)
+        "SELECT champ_id, source, region_group, SUM(games), SUM(wins)
          FROM champion_role_stats
          WHERE role = ?1 AND (patch = ?2 OR source = 'pro')
-         GROUP BY champ_id, source",
+         GROUP BY champ_id, source, region_group
+         ORDER BY CASE region_group WHEN 'GLOBAL_HIGH' THEN 0 WHEN 'PRO' THEN 1 ELSE 2 END",
     ) {
         if let Ok(rows) = stmt.query_map(params![input.target_role, input.patch], |r| {
             Ok((
                 r.get::<_, i64>(0)?,
                 r.get::<_, String>(1)?,
-                r.get::<_, i64>(2)?,
+                r.get::<_, String>(2)?,
                 r.get::<_, i64>(3)?,
+                r.get::<_, i64>(4)?,
             ))
         }) {
-            for (cid, src, g, w) in rows.flatten() {
-                let entry = role_stats.entry(cid).or_insert((0, 0, 0, 0));
+            for (cid, src, rgroup, g, w) in rows.flatten() {
                 if src == "pro" {
+                    let entry = role_stats.entry(cid).or_insert((0, 0, 0, 0));
                     entry.2 += g;
                     entry.3 += w;
-                } else {
+                } else if rgroup == "GLOBAL_HIGH" {
+                    global_seen.insert(cid);
+                    let entry = role_stats.entry(cid).or_insert((0, 0, 0, 0));
+                    entry.0 += g;
+                    entry.1 += w;
+                } else if !global_seen.contains(&cid) {
+                    let entry = role_stats.entry(cid).or_insert((0, 0, 0, 0));
                     entry.0 += g;
                     entry.1 += w;
                 }
@@ -238,11 +248,8 @@ pub fn recommend_draft(conn: &Connection, input: &DraftInput) -> Vec<DraftCandid
         }
     }
 
-    // Ensure high-mastery personal picks appear even if sparse in the current snapshot slice.
-    for &cid in input.personal_mastery.keys() {
-        role_stats.entry(cid).or_insert((0, 0, 0, 0));
-    }
-
+    // Do not dump unrelated high-mastery off-role champions into the target role list.
+    // Only keep personal mastery champions that already appeared at least once in this role.
     let m = input.weights.pseudo_count_m.max(1.0);
     let mut candidates = Vec::new();
 
@@ -262,8 +269,9 @@ pub fn recommend_draft(conn: &Connection, input: &DraftInput) -> Vec<DraftCandid
             sources.push("Pro".to_string());
         }
 
-        let sq_wr = smooth_winrate(sq_w as f64, sq_g as f64, 0.50, m);
-        let pro_wr = smooth_winrate(pro_w as f64, pro_g as f64, 0.50, m);
+        let meta_m = (m * 2.0).max(40.0);
+        let sq_wr = smooth_winrate(sq_w as f64, sq_g as f64, 0.50, meta_m);
+        let pro_wr = smooth_winrate(pro_w as f64, pro_g as f64, 0.50, meta_m);
         let blended_meta_wr = if sq_g > 0 && pro_g > 0 {
             sq_wr * 0.72 + pro_wr * 0.28
         } else if sq_g > 0 {
@@ -271,7 +279,8 @@ pub fn recommend_draft(conn: &Connection, input: &DraftInput) -> Vec<DraftCandid
         } else {
             pro_wr
         };
-        let meta_score = wr_to_score(blended_meta_wr);
+        let presence_bonus = ((sq_g + pro_g) as f64 / 20.0).clamp(0.0, 1.0) * 10.0;
+        let meta_score = (wr_to_score(blended_meta_wr) + presence_bonus).clamp(0.0, 100.0);
 
         // Counter score against revealed enemies (higher weight on same-role lane opponent).
         let mut counter_num = 0.0;

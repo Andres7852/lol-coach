@@ -25,6 +25,7 @@ const ROLES = ["TOP", "JUNGLE", "MIDDLE", "BOTTOM", "UTILITY"];
 export function DraftView({ gameflowPhase, championIndex }: DraftViewProps) {
   const [session, setSession] = useState<SanitizedChampSelect | null>(null);
   const [role, setRole] = useState("MIDDLE");
+  const [analyzedRole, setAnalyzedRole] = useState<string | null>(null);
   const [candidates, setCandidates] = useState<DraftCandidate[]>([]);
   const [teamPlans, setTeamPlans] = useState<TeamDraftPlan[]>([]);
   const [selectedBuild, setSelectedBuild] = useState<DynamicBuildRecommendation | null>(null);
@@ -36,15 +37,15 @@ export function DraftView({ gameflowPhase, championIndex }: DraftViewProps) {
   const resolveChamp = (id: number, keyOrName?: string): ChampionCatalogEntry | null =>
     resolveChampion(championIndex, id, keyOrName);
 
-  async function refresh() {
+  async function refresh(overrideRole?: string) {
     setLoading(true);
     setError(null);
     setStatus(null);
     try {
       const data = await getLiveChampSelect();
       setSession(data);
-      const effectiveRole = data?.assigned_position || role;
-      if (data?.assigned_position) setRole(data.assigned_position);
+      const effectiveRole = overrideRole || data?.assigned_position || role;
+      setRole(effectiveRole);
       const allies: Array<[number, string]> = (data?.my_team ?? [])
         .filter((s) => !s.is_local_player && s.champion_id > 0)
         .map((s) => [s.champion_id, s.assigned_position]);
@@ -73,6 +74,8 @@ export function DraftView({ gameflowPhase, championIndex }: DraftViewProps) {
         }
       }
       setCandidates(recs);
+      setAnalyzedRole(effectiveRole);
+      setSelectedBuild(null);
 
       const premades = (data?.my_team ?? []).filter(
         (s) => s.premade_riot_id || s.is_local_player
@@ -180,14 +183,29 @@ export function DraftView({ gameflowPhase, championIndex }: DraftViewProps) {
           </p>
         </div>
         <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
-          <select className="input" value={role} onChange={(e) => setRole(e.target.value)}>
+          <select
+            className="input"
+            value={role}
+            onChange={(e) => {
+              const nextRole = e.target.value;
+              setRole(nextRole);
+              if (candidates.length > 0) {
+                void refresh(nextRole);
+              }
+            }}
+          >
             {ROLES.map((r) => (
               <option key={r} value={r}>
                 {r}
               </option>
             ))}
           </select>
-          <button type="button" className="btn btn-primary btn-glow" onClick={refresh} disabled={loading}>
+          <button
+            type="button"
+            className="btn btn-primary btn-glow"
+            onClick={() => void refresh(role)}
+            disabled={loading}
+          >
             <RefreshCw size={15} />
             {loading ? "Calculando..." : "Analizar draft"}
           </button>
@@ -222,7 +240,7 @@ export function DraftView({ gameflowPhase, championIndex }: DraftViewProps) {
       {candidates.length > 0 && (
         <section className="panel view-enter">
           <div className="panel-header">
-            <h3>Top recomendaciones ({role})</h3>
+            <h3>Top recomendaciones ({analyzedRole ?? role})</h3>
             <span className="subtle mono" style={{ fontSize: 12 }}>
               Empirical-Bayes · Pro + High-Elo + Personal
             </span>

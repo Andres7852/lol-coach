@@ -2,9 +2,11 @@ use serde_json::json;
 use thiserror::Error;
 
 const DEFAULT_MODEL_CANDIDATES: &[&str] = &[
-    "gemini-3.8-flash",
     "gemini-3.5-flash",
+    "gemini-3.5-flash-lite",
     "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
+    "gemini-3.8-flash",
     "gemini-2.0-flash",
 ];
 
@@ -42,11 +44,23 @@ pub fn is_valid_gemini_model(model: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '-' | '_'))
 }
 
-/// Picks the best available text/flash `generateContent` model from a `/v1beta/models` response.
-pub fn select_best_flash_model(models_body: &serde_json::Value) -> Option<String> {
-    let models = models_body.get("models")?.as_array()?;
+pub fn should_fallback_error(err: &GeminiError) -> bool {
+    match err {
+        GeminiError::HttpStatus { status, .. } => {
+            matches!(*status, 404 | 429 | 500 | 502 | 503 | 504)
+        }
+        GeminiError::Network(_) => true,
+        GeminiError::MissingKey | GeminiError::InvalidModel | GeminiError::InvalidResponse => false,
+    }
+}
+
+/// Lists stable text/flash `generateContent` models from `/v1beta/models`, ordered by preference.
+pub fn rank_live_flash_models(models_body: &serde_json::Value) -> Vec<String> {
+    let Some(models) = models_body.get("models").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
     let mut flash_candidates: Vec<String> = Vec::new();
-    let mut fallback_candidates: Vec<String> = Vec::new();
+    let mut lite_candidates: Vec<String> = Vec::new();
 
     for m in models {
         let supports_generate = m
@@ -72,44 +86,60 @@ pub fn select_best_flash_model(models_body: &serde_json::Value) -> Option<String
             || short.contains("veo")
             || short.contains("imagen")
             || short.contains("aqa")
+            || short.contains("exp")
+            || short.contains("preview")
         {
             continue;
         }
-        if short.starts_with("gemini-") && short.contains("flash") && !short.contains("preview") && !short.contains("exp") {
+        if short.starts_with("gemini-") && short.contains("flash-lite") {
+            lite_candidates.push(short.to_string());
+        } else if short.starts_with("gemini-") && short.contains("flash") {
             flash_candidates.push(short.to_string());
-        } else if short.starts_with("gemini-") && !short.contains("exp") {
-            fallback_candidates.push(short.to_string());
         }
     }
 
-    // Prefer our known stable candidates in order if listed.
+    let mut ordered: Vec<String> = Vec::new();
     for preferred in DEFAULT_MODEL_CANDIDATES {
-        if flash_candidates.iter().any(|c| c == preferred) {
-            return Some((*preferred).to_string());
+        if (flash_candidates.iter().any(|c| c == preferred)
+            || lite_candidates.iter().any(|c| c == preferred))
+            && !ordered.iter().any(|x| x == preferred)
+        {
+            ordered.push((*preferred).to_string());
         }
     }
-    // Otherwise pick the highest lexicographical stable flash model (e.g. gemini-3.8-flash > gemini-3.5-flash).
     flash_candidates.sort();
-    flash_candidates
-        .pop()
-        .or_else(|| {
-            fallback_candidates.sort();
-            fallback_candidates.pop()
-        })
+    flash_candidates.reverse();
+    lite_candidates.sort();
+    lite_candidates.reverse();
+    for c in flash_candidates.into_iter().chain(lite_candidates) {
+        if !ordered.contains(&c) {
+            ordered.push(c);
+        }
+    }
+    ordered
 }
 
-async fn discover_live_model(http: &reqwest::Client, key: &str) -> Option<String> {
-    let resp = http
+pub fn select_best_flash_model(models_body: &serde_json::Value) -> Option<String> {
+    rank_live_flash_models(models_body).into_iter().next()
+}
+
+async fn discover_live_models(http: &reqwest::Client, key: &str) -> Vec<String> {
+    let Ok(resp) = http
         .get("https://generativelanguage.googleapis.com/v1beta/models")
         .header("x-goog-api-key", key)
+        .timeout(std::time::Duration::from_secs(10))
         .send()
         .await
-        .ok()?;
+    else {
+        return Vec::new();
+    };
     if !resp.status().is_success() {
-        return None;
+        return Vec::new();
     }
-    let body: serde_json::Value = resp.json().await.ok()?;
-    select_best_flash_model(&body)
+    let Ok(body) = resp.json::<serde_json::Value>().await else {
+        return Vec::new();
+    };
+    rank_live_flash_models(&body)
 }
 
 async fn call_generate(
@@ -124,6 +154,7 @@ async fn call_generate(
     let resp = http
         .post(&url)
         .header("x-goog-api-key", key)
+        .timeout(std::time::Duration::from_secs(18))
         .json(payload)
         .send()
         .await
@@ -197,33 +228,33 @@ pub async fn generate_coaching_text(
         }
     });
 
-    match call_generate(http, key, clean_model, &payload).await {
-        Ok(text) => Ok((text, clean_model.to_string())),
-        Err(GeminiError::HttpStatus { status: 404, .. }) => {
-            // Configured model was retired or unavailable for this key: discover a live flash model automatically.
-            if let Some(live_model) = discover_live_model(http, key).await {
-                if live_model != clean_model {
-                    let text = call_generate(http, key, &live_model, &payload).await?;
-                    return Ok((text, live_model));
-                }
-            }
-            for fallback in DEFAULT_MODEL_CANDIDATES {
-                if *fallback == clean_model {
-                    continue;
-                }
-                if let Ok(text) = call_generate(http, key, fallback, &payload).await {
-                    return Ok((text, (*fallback).to_string()));
-                }
-            }
-            Err(GeminiError::HttpStatus {
-                status: 404,
-                detail: format!(
-                    "El modelo '{clean_model}' no está disponible para tu API key. Actualiza el modelo en Ajustes."
-                ),
-            })
+    // Try configured model first; if unavailable, overloaded (503/429), or timed out,
+    // automatically cascade through live Flash & Flash-Lite models.
+    let first_err = match call_generate(http, key, clean_model, &payload).await {
+        Ok(text) => return Ok((text, clean_model.to_string())),
+        Err(e) if should_fallback_error(&e) => e,
+        Err(other) => return Err(other),
+    };
+
+    let mut candidates = discover_live_models(http, key).await;
+    for fallback in DEFAULT_MODEL_CANDIDATES {
+        if !candidates.iter().any(|c| c == fallback) {
+            candidates.push((*fallback).to_string());
         }
-        Err(other) => Err(other),
     }
+
+    let mut last_err = first_err;
+    for cand in candidates.into_iter().filter(|c| c != clean_model).take(4) {
+        match call_generate(http, key, &cand, &payload).await {
+            Ok(text) => return Ok((text, cand)),
+            Err(e) if should_fallback_error(&e) => {
+                last_err = e;
+            }
+            Err(other) => return Err(other),
+        }
+    }
+
+    Err(last_err)
 }
 
 #[cfg(test)]
@@ -256,6 +287,16 @@ mod tests {
             select_best_flash_model(&body).as_deref(),
             Some("gemini-3.5-flash")
         );
+    }
+
+    #[test]
+    fn fallback_triggers_on_404_503_429_and_network_errors() {
+        assert!(should_fallback_error(&GeminiError::HttpStatus { status: 404, detail: String::new() }));
+        assert!(should_fallback_error(&GeminiError::HttpStatus { status: 503, detail: String::new() }));
+        assert!(should_fallback_error(&GeminiError::HttpStatus { status: 429, detail: String::new() }));
+        assert!(should_fallback_error(&GeminiError::Network("timeout".into())));
+        assert!(!should_fallback_error(&GeminiError::HttpStatus { status: 401, detail: String::new() }));
+        assert!(!should_fallback_error(&GeminiError::InvalidModel));
     }
 
     #[test]
