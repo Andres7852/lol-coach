@@ -352,3 +352,134 @@ export const importLolCoachRunes = (payload: {
   invoke<{ action: string; page_name: string; page_id: number }>("import_lolcoach_runes", {
     payload,
   });
+
+export interface TierListEntry {
+  champ_id: number;
+  name: string;
+  role: string;
+  damage_hint: string;
+  tags: string[];
+  games: number;
+  wins: number;
+  winrate: number;
+  pickrate: number;
+  banrate: number;
+  score: number;
+  tier: string;
+  source: string;
+}
+
+export interface ChampionPairStat {
+  champ_id: number;
+  name: string;
+  damage_hint: string;
+  games: number;
+  wins: number;
+  winrate: number;
+  avg_gd10: number | null;
+}
+
+export interface ChampionDetail {
+  champ_id: number;
+  name: string;
+  role: string;
+  best_matchups: ChampionPairStat[];
+  worst_matchups: ChampionPairStat[];
+  best_synergies: ChampionPairStat[];
+}
+
+export interface PoolChampionItem {
+  champ_id: number;
+  name: string;
+  damage_hint: string;
+  tags: string[];
+  mastery_level: number;
+  mastery_points: number;
+  personal_games: number;
+  personal_wins: number;
+  personal_wr: number;
+  meta_games: number;
+  meta_wr: number;
+  verdict: string;
+  reason: string;
+}
+
+export interface ChampionPoolReport {
+  role: string;
+  playstyle: string;
+  current_pool: PoolChampionItem[];
+  coverage: {
+    ad: number;
+    ap: number;
+    hybrid: number;
+    frontline: number;
+    total: number;
+  };
+  gaps: string[];
+  suggestions: Array<{
+    champ_id: number;
+    name: string;
+    damage_hint: string;
+    tags: string[];
+    meta_wr: number;
+    meta_games: number;
+    fit_score: number;
+    reason: string;
+  }>;
+}
+
+export interface ProfileAggregateStats {
+  total_games: number;
+  wins: number;
+  losses: number;
+  winrate: number;
+  avg_kda: number;
+  avg_cs_per_min: number;
+  avg_vision_per_min: number;
+  current_streak: number;
+  by_role: Array<{
+    role: string;
+    games: number;
+    wins: number;
+    winrate: number;
+  }>;
+  by_champion: Array<{
+    champ_id: number;
+    champ_name: string;
+    role: string;
+    games: number;
+    wins: number;
+    winrate: number;
+    avg_kills: number;
+    avg_deaths: number;
+    avg_assists: number;
+    avg_cs_per_min: number;
+    avg_vision_per_min: number;
+  }>;
+}
+
+export interface StorageStats {
+  user_db_bytes: number;
+  snapshot_db_bytes: number;
+  cached_matches: number;
+  mastery_count: number;
+}
+
+export const getTierList = (role: string, source: string, limit = 100) =>
+  invoke<TierListEntry[]>("get_tier_list", { role, source, limit });
+
+export const getChampionDetail = (champId: number, role: string, regionGroup?: string) =>
+  invoke<ChampionDetail>("get_champion_detail", {
+    champId,
+    role,
+    regionGroup: regionGroup ?? null,
+  });
+
+export const getChampionPoolReport = (role: string, playstyle: string) =>
+  invoke<ChampionPoolReport>("get_champion_pool_report", { role, playstyle });
+
+export const getProfileStats = () => invoke<ProfileAggregateStats>("get_profile_stats");
+
+export const getStorageStats = () => invoke<StorageStats>("get_storage_stats");
+
+export const compactLocalDb = () => invoke<StorageStats>("compact_local_db");

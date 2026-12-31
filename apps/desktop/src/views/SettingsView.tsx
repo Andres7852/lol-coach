@@ -1,23 +1,40 @@
-import { useState } from "react";
-import { RefreshCw, Save } from "lucide-react";
+import { useEffect, useState } from "react";
+import { RefreshCw, Save, Cpu, HardDrive } from "lucide-react";
 import type { AppSettings, SnapshotMeta } from "../lib/types";
-import { saveApiKeys, triggerSnapshotSync, updateSettings } from "../lib/tauri";
+import {
+  compactLocalDb,
+  getStorageStats,
+  saveApiKeys,
+  triggerSnapshotSync,
+  updateSettings,
+  type StorageStats,
+} from "../lib/tauri";
 
 interface SettingsViewProps {
   settings: AppSettings;
   hasRiotKey: boolean;
   hasGeminiKey: boolean;
   snapshotMeta: SnapshotMeta | null;
+  lightMode: boolean;
+  onToggleLightMode: (next: boolean) => void;
   onUpdated: () => Promise<void>;
 }
 
 const REGIONS = ["LA1", "LA2", "NA1", "BR1", "EUW1", "EUN1", "KR", "JP1"];
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
 
 export function SettingsView({
   settings,
   hasRiotKey,
   hasGeminiKey,
   snapshotMeta,
+  lightMode,
+  onToggleLightMode,
   onUpdated,
 }: SettingsViewProps) {
   const [region, setRegion] = useState(settings.region);
@@ -28,6 +45,25 @@ export function SettingsView({
   const [geminiKey, setGeminiKey] = useState("");
   const [status, setStatus] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [storage, setStorage] = useState<StorageStats | null>(null);
+
+  useEffect(() => {
+    void getStorageStats().then(setStorage).catch(() => setStorage(null));
+  }, [snapshotMeta?.snapshot_version]);
+
+  async function handleCompact() {
+    setBusy(true);
+    setStatus(null);
+    try {
+      const next = await compactLocalDb();
+      setStorage(next);
+      setStatus("Base de datos local compactada y optimizada.");
+    } catch (err) {
+      setStatus(`Error: ${String(err)}`);
+    } finally {
+      setBusy(false);
+    }
+  }
 
   async function handleSave() {
     setBusy(true);
@@ -175,6 +211,54 @@ export function SettingsView({
         </div>
 
         {status && <p className="muted" style={{ margin: 0 }}>{status}</p>}
+      </section>
+
+      <section className="panel" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+        <div className="panel-header" style={{ marginBottom: 0 }}>
+          <h3 style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <Cpu size={18} style={{ color: "var(--accent)" }} />
+            Rendimiento (optimizado para 8 GB de RAM)
+          </h3>
+          <button
+            type="button"
+            className={`btn ${lightMode ? "btn-primary" : ""}`}
+            onClick={() => onToggleLightMode(!lightMode)}
+          >
+            {lightMode ? "Modo Ligero: ACTIVO" : "Activar Modo Ligero"}
+          </button>
+        </div>
+        <p className="muted" style={{ margin: 0, fontSize: 13 }}>
+          El modo ligero desactiva efectos 3D, glows y animaciones de fondo para reducir aún más el
+          uso de RAM y GPU mientras juegas League of Legends.
+        </p>
+        {storage && (
+          <div className="grid-3">
+            <div>
+              <span className="stat-label">user.db (tu historial)</span>
+              <div className="mono" style={{ fontSize: 16, fontWeight: 600 }}>
+                {formatBytes(storage.user_db_bytes)}
+              </div>
+              <span className="subtle mono" style={{ fontSize: 11 }}>
+                {storage.cached_matches} partidas · {storage.mastery_count} maestrías
+              </span>
+            </div>
+            <div>
+              <span className="stat-label">snapshot.db (meta/pro)</span>
+              <div className="mono" style={{ fontSize: 16, fontWeight: 600 }}>
+                {formatBytes(storage.snapshot_db_bytes)}
+              </div>
+              <span className="subtle mono" style={{ fontSize: 11 }}>
+                Solo lectura · Ultra-rápida
+              </span>
+            </div>
+            <div style={{ display: "flex", alignItems: "center" }}>
+              <button type="button" className="btn" onClick={() => void handleCompact()} disabled={busy}>
+                <HardDrive size={14} />
+                Compactar BD
+              </button>
+            </div>
+          </div>
+        )}
       </section>
     </div>
   );

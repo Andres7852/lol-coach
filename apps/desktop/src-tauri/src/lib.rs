@@ -4,6 +4,7 @@ pub mod draft_engine;
 pub mod gemini_client;
 pub mod keyring_store;
 pub mod lcu;
+pub mod meta_analytics;
 pub mod postgame;
 pub mod riot_api;
 pub mod snapshot_sync;
@@ -17,6 +18,11 @@ use crate::account_link::{
 use crate::build_engine::{recommend_build, DynamicBuildRecommendation};
 use crate::draft_engine::{recommend_draft, DraftCandidate, DraftInput, ScoringWeights};
 use crate::gemini_client::generate_coaching_text;
+use crate::meta_analytics::{
+    analyze_champion_pool, compute_personal_wr_map, compute_profile_stats, query_champion_detail,
+    query_tier_list, ChampionDetail, ChampionPoolReport, ProfileAggregateStats, StorageStats,
+    TierListEntry,
+};
 use crate::postgame::{analyze_match, PostGameReport};
 use crate::team_optimizer::{optimize_premade_picks, PremadeSlot, TeamDraftPlan};
 use crate::keyring_store::{OsKeyringStore, SecretStore, KEY_GEMINI_API, KEY_RIOT_API};
@@ -967,17 +973,19 @@ async fn get_draft_recommendations(
         .map(|m| m.patch)
         .unwrap_or_else(|| "16.1".to_string());
 
-    let personal_mastery = {
+    let (personal_mastery, personal_wr) = {
         let conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
         let settings = load_settings(&conn).map_err(|e| e.to_string())?;
-        match settings.saved_puuid {
+        let mastery = match settings.saved_puuid {
             Some(puuid) => list_top_masteries(&conn, &puuid, 50)
                 .map_err(|e| e.to_string())?
                 .into_iter()
                 .map(|m| (m.champ_id, (m.mastery_level, m.mastery_points, m.last_play_time)))
                 .collect(),
             None => std::collections::HashMap::new(),
-        }
+        };
+        let wr = compute_personal_wr_map(&conn);
+        (mastery, wr)
     };
 
     let input = DraftInput {
@@ -987,7 +995,7 @@ async fn get_draft_recommendations(
         enemy_picks,
         banned_ids,
         personal_mastery,
-        personal_wr: std::collections::HashMap::new(),
+        personal_wr,
         weights: ScoringWeights::default(),
         limit: 8,
     };
@@ -1366,6 +1374,126 @@ async fn get_champion_catalog(
     Ok(fetched)
 }
 
+#[tauri::command]
+async fn get_tier_list(
+    state: State<'_, AppState>,
+    role: String,
+    source: String,
+    limit: Option<usize>,
+) -> Result<Vec<TierListEntry>, String> {
+    let _snap_guard = state.snapshot_lock.read().await;
+    let snap_path = state.data_dir.join("snapshot.db");
+    let snap = Connection::open_with_flags(
+        &snap_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|_| "Descarga un snapshot primero desde Ajustes.".to_string())?;
+    let patch = read_local_snapshot_meta(&snap_path)
+        .ok()
+        .flatten()
+        .map(|m| m.patch)
+        .unwrap_or_else(|| "16.24".to_string());
+    Ok(query_tier_list(&snap, &patch, &role, &source, limit.unwrap_or(100)))
+}
+
+#[tauri::command]
+async fn get_champion_detail(
+    state: State<'_, AppState>,
+    champ_id: i64,
+    role: String,
+    region_group: Option<String>,
+) -> Result<ChampionDetail, String> {
+    let _snap_guard = state.snapshot_lock.read().await;
+    let snap_path = state.data_dir.join("snapshot.db");
+    let snap = Connection::open_with_flags(
+        &snap_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|_| "Descarga un snapshot primero desde Ajustes.".to_string())?;
+    let patch = read_local_snapshot_meta(&snap_path)
+        .ok()
+        .flatten()
+        .map(|m| m.patch)
+        .unwrap_or_else(|| "16.24".to_string());
+    Ok(query_champion_detail(
+        &snap,
+        &patch,
+        champ_id,
+        &role,
+        region_group.as_deref().unwrap_or("GLOBAL_HIGH"),
+        5,
+    ))
+}
+
+#[tauri::command]
+async fn get_champion_pool_report(
+    state: State<'_, AppState>,
+    role: String,
+    playstyle: String,
+) -> Result<ChampionPoolReport, String> {
+    let _snap_guard = state.snapshot_lock.read().await;
+    let snap_path = state.data_dir.join("snapshot.db");
+    let snap = Connection::open_with_flags(
+        &snap_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|_| "Descarga un snapshot primero desde Ajustes.".to_string())?;
+    let patch = read_local_snapshot_meta(&snap_path)
+        .ok()
+        .flatten()
+        .map(|m| m.patch)
+        .unwrap_or_else(|| "16.24".to_string());
+    let conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+    let settings = load_settings(&conn).map_err(|e| e.to_string())?;
+    Ok(analyze_champion_pool(
+        &conn,
+        &snap,
+        &patch,
+        settings.saved_puuid.as_deref(),
+        &role,
+        &playstyle,
+    ))
+}
+
+#[tauri::command]
+async fn get_profile_stats(state: State<'_, AppState>) -> Result<ProfileAggregateStats, String> {
+    let conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+    Ok(compute_profile_stats(&conn))
+}
+
+#[tauri::command]
+async fn get_storage_stats(state: State<'_, AppState>) -> Result<StorageStats, String> {
+    let user_db_bytes = std::fs::metadata(state.data_dir.join("user.db"))
+        .map(|m| m.len())
+        .unwrap_or(0);
+    let snapshot_db_bytes = std::fs::metadata(state.data_dir.join("snapshot.db"))
+        .map(|m| m.len())
+        .unwrap_or(0);
+    let conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+    let cached_matches: i64 = conn
+        .query_row("SELECT COUNT(*) FROM matches", [], |r| r.get(0))
+        .unwrap_or(0);
+    let mastery_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM champion_mastery_cache", [], |r| r.get(0))
+        .unwrap_or(0);
+    Ok(StorageStats {
+        user_db_bytes,
+        snapshot_db_bytes,
+        cached_matches,
+        mastery_count,
+    })
+}
+
+#[tauri::command]
+async fn compact_local_db(state: State<'_, AppState>) -> Result<StorageStats, String> {
+    {
+        let conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        conn.execute_batch("VACUUM; PRAGMA optimize;")
+            .map_err(|e| format!("Error compactando BD: {e}"))?;
+    }
+    get_storage_stats(state).await
+}
+
 pub fn run() {
     tauri::Builder::default()
         .setup(|app| {
@@ -1422,6 +1550,12 @@ pub fn run() {
             get_draft_recommendations,
             get_premade_team_plans,
             get_dynamic_build,
+            get_tier_list,
+            get_champion_detail,
+            get_champion_pool_report,
+            get_profile_stats,
+            get_storage_stats,
+            compact_local_db,
             ask_gemini_coach,
             analyze_cached_match,
             get_champion_catalog,

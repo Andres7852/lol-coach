@@ -1,6 +1,14 @@
-import { Home, Swords, Radio, Users, Settings } from "lucide-react";
+import { Home, Swords, Radio, Users, Settings, Trophy, Layers, BarChart3 } from "lucide-react";
 
-export type NavTab = "home" | "live-draft" | "draft" | "friends" | "settings";
+export type NavTab =
+  | "home"
+  | "live-draft"
+  | "draft"
+  | "tierlist"
+  | "pool"
+  | "review"
+  | "friends"
+  | "settings";
 
 interface SidebarProps {
   active: NavTab;
@@ -48,7 +56,34 @@ export function Sidebar({ active, onSelect, patchLabel, liveDraftActive }: Sideb
             onClick={() => onSelect("draft")}
           >
             <Swords size={17} />
-            <span>Simulador / Builds</span>
+            <span>Simulador 5v5</span>
+          </button>
+
+          <button
+            type="button"
+            className={`nav-item ${active === "tierlist" ? "active" : ""}`}
+            onClick={() => onSelect("tierlist")}
+          >
+            <Trophy size={17} />
+            <span>Tier List</span>
+          </button>
+
+          <button
+            type="button"
+            className={`nav-item ${active === "pool" ? "active" : ""}`}
+            onClick={() => onSelect("pool")}
+          >
+            <Layers size={17} />
+            <span>Champion Pool</span>
+          </button>
+
+          <button
+            type="button"
+            className={`nav-item ${active === "review" ? "active" : ""}`}
+            onClick={() => onSelect("review")}
+          >
+            <BarChart3 size={17} />
+            <span>Post-Partida</span>
           </button>
 
           <button
@@ -71,7 +106,7 @@ export function Sidebar({ active, onSelect, patchLabel, liveDraftActive }: Sideb
         </nav>
       </div>
       <div className="subtle" style={{ padding: "8px 10px", fontSize: 11 }}>
-        Cumple políticas Riot · Sin lectura de memoria
+        Ultra-ligero · Riot ToS OK
       </div>
     </aside>
   );

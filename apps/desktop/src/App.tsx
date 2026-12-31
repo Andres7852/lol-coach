@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from "react";
 import { Sidebar, type NavTab } from "./components/Sidebar";
 import { ConnectionBadge } from "./components/ConnectionBadge";
 import { OnboardingModal } from "./components/OnboardingModal";
@@ -6,6 +6,12 @@ import { HomeView } from "./views/HomeView";
 import { DraftView } from "./views/DraftView";
 import { FriendsView } from "./views/FriendsView";
 import { SettingsView } from "./views/SettingsView";
+
+const TierListView = lazy(() => import("./views/TierListView").then((m) => ({ default: m.TierListView })));
+const ChampionPoolView = lazy(() => import("./views/ChampionPoolView").then((m) => ({ default: m.ChampionPoolView })));
+const ReviewView = lazy(() => import("./views/ReviewView").then((m) => ({ default: m.ReviewView })));
+
+const LIGHT_MODE_KEY = "lolcoach_light_mode";
 import {
   acceptLcuAccount,
   getBootstrap,
@@ -39,6 +45,22 @@ export function App() {
   const [syncing, setSyncing] = useState(false);
   const [syncProgress, setSyncProgress] = useState<SyncProgressEvent | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [lightMode, setLightMode] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem(LIGHT_MODE_KEY) === "1";
+    } catch {
+      return false;
+    }
+  });
+
+  useEffect(() => {
+    document.body.classList.toggle("light-mode", lightMode);
+    try {
+      window.localStorage.setItem(LIGHT_MODE_KEY, lightMode ? "1" : "0");
+    } catch {
+      // Ignore storage errors in restricted contexts.
+    }
+  }, [lightMode]);
 
   const championIndex = useMemo(() => buildChampionIndex(catalog), [catalog]);
 
@@ -258,6 +280,32 @@ export function App() {
               />
             )}
 
+            {tab === "tierlist" && (
+              <Suspense fallback={<p className="muted">Cargando Tier List...</p>}>
+                <TierListView
+                  championIndex={championIndex}
+                  loadoutAssets={loadoutAssets}
+                  flashKey={data.settings.flash_key === "D" ? "D" : "F"}
+                />
+              </Suspense>
+            )}
+
+            {tab === "pool" && (
+              <Suspense fallback={<p className="muted">Cargando Champion Pool...</p>}>
+                <ChampionPoolView championIndex={championIndex} />
+              </Suspense>
+            )}
+
+            {tab === "review" && (
+              <Suspense fallback={<p className="muted">Cargando Post-Partida...</p>}>
+                <ReviewView
+                  profile={data.profile}
+                  matches={data.recent_matches}
+                  championIndex={championIndex}
+                />
+              </Suspense>
+            )}
+
             {tab === "friends" && (
               <FriendsView
                 defaultRegion={data.settings.region}
@@ -272,6 +320,8 @@ export function App() {
                 hasRiotKey={data.has_riot_key}
                 hasGeminiKey={data.has_gemini_key}
                 snapshotMeta={data.snapshot_meta}
+                lightMode={lightMode}
+                onToggleLightMode={setLightMode}
                 onUpdated={async () => {
                   await loadBootstrap();
                   await loadCatalog();

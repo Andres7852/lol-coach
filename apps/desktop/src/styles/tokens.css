@@ -1080,6 +1080,22 @@ select:focus-visible {
   border: 1px solid var(--border);
 }
 
+/* Light / 8 GB RAM Performance Mode */
+body.light-mode *,
+body.light-mode *::before,
+body.light-mode *::after {
+  animation: none !important;
+  transition: none !important;
+  backdrop-filter: none !important;
+  box-shadow: none !important;
+}
+
+body.light-mode .showcase-ring,
+body.light-mode .showcase-orb,
+body.light-mode .btn-glow::after {
+  display: none !important;
+}
+
 .field {
   display: flex;
   flex-direction: column;

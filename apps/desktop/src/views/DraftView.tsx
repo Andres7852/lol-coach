@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useState } from "react";
-import { RefreshCw, Sparkles, Download, ShieldAlert } from "lucide-react";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { RefreshCw, Sparkles, Download, ShieldAlert, X, Plus } from "lucide-react";
 import type { ChampionCatalogEntry, SanitizedChampSelect } from "../lib/types";
 import {
   askGeminiCoach,
@@ -63,6 +63,59 @@ export function DraftView({
   const [loading, setLoading] = useState(false);
   const [importingOpt, setImportingOpt] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  // Interactive 5v5 simulator state (used when mode === "simulator").
+  const [simChampId, setSimChampId] = useState<number>(0);
+  const [simPickRole, setSimPickRole] = useState<string>("TOP");
+  const [simAllies, setSimAllies] = useState<Array<{ champ_id: number; role: string }>>([]);
+  const [simEnemies, setSimEnemies] = useState<Array<{ champ_id: number; role: string }>>([]);
+  const [simBans, setSimBans] = useState<number[]>([]);
+
+  const sortedCatalog = useMemo(
+    () => [...championIndex.byId.values()].sort((a, b) => a.name.localeCompare(b.name)),
+    [championIndex]
+  );
+
+  const buildSimSession = useCallback(
+    (
+      alliesList: Array<{ champ_id: number; role: string }>,
+      enemiesList: Array<{ champ_id: number; role: string }>,
+      bansList: number[],
+      targetRole: string
+    ): SanitizedChampSelect => ({
+      local_cell_id: 0,
+      assigned_position: targetRole,
+      ally_bans: bansList,
+      enemy_bans: [],
+      my_team: [
+        {
+          cell_id: 0,
+          champion_id: 0,
+          assigned_position: targetRole,
+          label: "Tú",
+          is_local_player: true,
+          premade_riot_id: null,
+        },
+        ...alliesList.map((a, idx) => ({
+          cell_id: idx + 1,
+          champion_id: a.champ_id,
+          assigned_position: a.role,
+          label: `Aliado ${idx + 1}`,
+          is_local_player: false,
+          premade_riot_id: null,
+        })),
+      ],
+      their_team: enemiesList.map((e, idx) => ({
+        cell_id: 10 + idx,
+        champion_id: e.champ_id,
+        assigned_position: e.role,
+        label: `Rival ${idx + 1}`,
+        is_local_player: false,
+        premade_riot_id: null,
+      })),
+    }),
+    []
+  );
 
   const resolveChamp = useCallback(
     (id: number, keyOrName?: string): ChampionCatalogEntry | null =>
@@ -176,9 +229,64 @@ export function DraftView({
 
   async function handleManualRefresh(nextRole?: string) {
     setStatus(null);
-    const current = mode === "live" ? await getLiveChampSelect().catch(() => null) : null;
-    if (mode === "live") setSession(current);
-    await runAnalysis(current, nextRole ?? role);
+    const targetRole = nextRole ?? role;
+    if (mode === "live") {
+      const current = await getLiveChampSelect().catch(() => null);
+      setSession(current);
+      await runAnalysis(current, targetRole);
+    } else {
+      const simSession = buildSimSession(simAllies, simEnemies, simBans, targetRole);
+      setSession(simSession);
+      await runAnalysis(simSession, targetRole);
+    }
+  }
+
+  function addSimChamp(bucket: "ally" | "enemy" | "ban") {
+    const cid = simChampId || sortedCatalog[0]?.champ_id || 0;
+    if (cid <= 0) return;
+    if (simAllies.some((a) => a.champ_id === cid) || simEnemies.some((e) => e.champ_id === cid) || simBans.includes(cid)) {
+      return;
+    }
+    let nextAllies = simAllies;
+    let nextEnemies = simEnemies;
+    let nextBans = simBans;
+    if (bucket === "ally" && simAllies.length < 4) {
+      nextAllies = [...simAllies, { champ_id: cid, role: simPickRole }];
+      setSimAllies(nextAllies);
+    } else if (bucket === "enemy" && simEnemies.length < 5) {
+      nextEnemies = [...simEnemies, { champ_id: cid, role: simPickRole }];
+      setSimEnemies(nextEnemies);
+    } else if (bucket === "ban" && simBans.length < 10) {
+      nextBans = [...simBans, cid];
+      setSimBans(nextBans);
+    } else {
+      return;
+    }
+    const simSession = buildSimSession(nextAllies, nextEnemies, nextBans, role);
+    setSession(simSession);
+    void runAnalysis(simSession, role);
+  }
+
+  function removeSimChamp(bucket: "ally" | "enemy" | "ban", cid: number) {
+    const nextAllies = bucket === "ally" ? simAllies.filter((a) => a.champ_id !== cid) : simAllies;
+    const nextEnemies = bucket === "enemy" ? simEnemies.filter((e) => e.champ_id !== cid) : simEnemies;
+    const nextBans = bucket === "ban" ? simBans.filter((b) => b !== cid) : simBans;
+    setSimAllies(nextAllies);
+    setSimEnemies(nextEnemies);
+    setSimBans(nextBans);
+    const simSession = buildSimSession(nextAllies, nextEnemies, nextBans, role);
+    setSession(simSession);
+    void runAnalysis(simSession, role);
+  }
+
+  function clearSimulator() {
+    setSimAllies([]);
+    setSimEnemies([]);
+    setSimBans([]);
+    setSession(null);
+    setCandidates([]);
+    setInsights(null);
+    setSelectedBuild(null);
   }
 
   async function handleInspectBuild(cand: DraftCandidate) {
@@ -378,6 +486,113 @@ export function DraftView({
         >
           <span style={{ color: "var(--live)" }}>{status}</span>
         </div>
+      )}
+
+      {/* Interactive 5v5 Draft Simulator Controls */}
+      {mode === "simulator" && (
+        <section className="panel" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+            <select
+              className="input"
+              style={{ minWidth: 170 }}
+              value={simChampId || sortedCatalog[0]?.champ_id || 0}
+              onChange={(e) => setSimChampId(Number(e.target.value))}
+              aria-label="Seleccionar campeón para simular"
+            >
+              {sortedCatalog.map((ch) => (
+                <option key={ch.champ_id} value={ch.champ_id}>
+                  {ch.name} ({ch.damage_hint})
+                </option>
+              ))}
+            </select>
+            <select
+              className="input"
+              value={simPickRole}
+              onChange={(e) => setSimPickRole(e.target.value)}
+              aria-label="Rol del campeón simulado"
+            >
+              {ROLES.map((r) => (
+                <option key={r} value={r}>
+                  {formatRole(r)}
+                </option>
+              ))}
+            </select>
+            <button type="button" className="btn" onClick={() => addSimChamp("ally")} disabled={simAllies.length >= 4}>
+              <Plus size={14} /> Aliado ({simAllies.length}/4)
+            </button>
+            <button type="button" className="btn" onClick={() => addSimChamp("enemy")} disabled={simEnemies.length >= 5}>
+              <Plus size={14} /> Rival ({simEnemies.length}/5)
+            </button>
+            <button type="button" className="btn" onClick={() => addSimChamp("ban")} disabled={simBans.length >= 10}>
+              <Plus size={14} /> Ban ({simBans.length}/10)
+            </button>
+            {(simAllies.length > 0 || simEnemies.length > 0 || simBans.length > 0) && (
+              <button type="button" className="btn" onClick={clearSimulator}>
+                Limpiar
+              </button>
+            )}
+          </div>
+          {(simAllies.length > 0 || simEnemies.length > 0 || simBans.length > 0) && (
+            <div style={{ display: "flex", gap: 14, flexWrap: "wrap", fontSize: 12 }}>
+              {simAllies.length > 0 && (
+                <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                  <span className="subtle mono">Aliados:</span>
+                  {simAllies.map((a) => (
+                    <button
+                      key={`sa-${a.champ_id}`}
+                      type="button"
+                      className="status-pill live"
+                      style={{ cursor: "pointer", gap: 4, padding: "2px 6px" }}
+                      onClick={() => removeSimChamp("ally", a.champ_id)}
+                      title="Quitar aliado"
+                    >
+                      <ChampionAvatar champion={resolveChamp(a.champ_id)} size={18} />
+                      <span>{formatRole(a.role)}</span>
+                      <X size={11} />
+                    </button>
+                  ))}
+                </div>
+              )}
+              {simEnemies.length > 0 && (
+                <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                  <span className="subtle mono">Rivales:</span>
+                  {simEnemies.map((e) => (
+                    <button
+                      key={`se-${e.champ_id}`}
+                      type="button"
+                      className="status-pill warn"
+                      style={{ cursor: "pointer", gap: 4, padding: "2px 6px" }}
+                      onClick={() => removeSimChamp("enemy", e.champ_id)}
+                      title="Quitar rival"
+                    >
+                      <ChampionAvatar champion={resolveChamp(e.champ_id)} size={18} ring="danger" />
+                      <span>{formatRole(e.role)}</span>
+                      <X size={11} />
+                    </button>
+                  ))}
+                </div>
+              )}
+              {simBans.length > 0 && (
+                <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                  <span className="subtle mono">Bans:</span>
+                  {simBans.map((bid) => (
+                    <button
+                      key={`sb-${bid}`}
+                      type="button"
+                      className="status-pill"
+                      style={{ cursor: "pointer", gap: 4, padding: "2px 6px" }}
+                      onClick={() => removeSimChamp("ban", bid)}
+                      title="Quitar ban"
+                    >
+                      <ChampionAvatar champion={resolveChamp(bid)} size={18} ring="danger" />
+                      <X size={11} />
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+        </section>
       )}
 
       {/* iTero-style Live Composition Insights Strip */}
