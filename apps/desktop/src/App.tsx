@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { Sidebar, type NavTab } from "./components/Sidebar";
 import { ConnectionBadge } from "./components/ConnectionBadge";
 import { OnboardingModal } from "./components/OnboardingModal";
@@ -9,19 +9,38 @@ import { SettingsView } from "./views/SettingsView";
 import {
   acceptLcuAccount,
   getBootstrap,
+  getChampionCatalog,
   listMatchesPage,
   onSyncProgress,
   syncActiveHistory,
 } from "./lib/tauri";
-import type { BootstrapPayload, FriendEntry, SyncProgressEvent } from "./lib/types";
+import { buildChampionIndex, SPOTLIGHT_CHAMPIONS } from "./lib/champions";
+import type {
+  BootstrapPayload,
+  ChampionCatalogEntry,
+  FriendEntry,
+  SyncProgressEvent,
+} from "./lib/types";
 
 export function App() {
   const [tab, setTab] = useState<NavTab>("home");
   const [data, setData] = useState<BootstrapPayload | null>(null);
+  const [catalog, setCatalog] = useState<ChampionCatalogEntry[]>(SPOTLIGHT_CHAMPIONS);
   const [showOnboarding, setShowOnboarding] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [syncProgress, setSyncProgress] = useState<SyncProgressEvent | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  const championIndex = useMemo(() => buildChampionIndex(catalog), [catalog]);
+
+  const loadCatalog = useCallback(async () => {
+    try {
+      const entries = await getChampionCatalog();
+      if (entries.length > 0) setCatalog(entries);
+    } catch {
+      // Keep spotlight fallback if offline on first launch.
+    }
+  }, []);
 
   const loadBootstrap = useCallback(async () => {
     try {
@@ -38,6 +57,7 @@ export function App() {
 
   useEffect(() => {
     void loadBootstrap();
+    void loadCatalog();
     let cancelled = false;
     let unlisten: (() => void) | undefined;
     void onSyncProgress((ev) => setSyncProgress(ev)).then((fn) => {
@@ -51,7 +71,7 @@ export function App() {
       cancelled = true;
       if (unlisten) unlisten();
     };
-  }, [loadBootstrap]);
+  }, [loadBootstrap, loadCatalog]);
 
   async function handleSync() {
     setSyncing(true);
@@ -60,6 +80,7 @@ export function App() {
     try {
       await syncActiveHistory(0, 30);
       await loadBootstrap();
+      await loadCatalog();
     } catch (err) {
       setError(String(err));
     } finally {
@@ -144,40 +165,48 @@ export function App() {
             </div>
           )}
 
-          {tab === "home" && (
-            <HomeView
-              accountState={data.account_state}
-              profile={data.profile}
-              masteries={data.top_masteries}
-              matches={data.recent_matches}
-              hasRiotKey={data.has_riot_key}
-              syncing={syncing}
-              syncProgress={syncProgress}
-              onSync={handleSync}
-              onLoadMore={handleLoadMore}
-              onOpenOnboarding={() => setShowOnboarding(true)}
-            />
-          )}
+          <div key={tab} className="view-enter">
+            {tab === "home" && (
+              <HomeView
+                accountState={data.account_state}
+                profile={data.profile}
+                masteries={data.top_masteries}
+                matches={data.recent_matches}
+                championIndex={championIndex}
+                hasRiotKey={data.has_riot_key}
+                syncing={syncing}
+                syncProgress={syncProgress}
+                onSync={handleSync}
+                onLoadMore={handleLoadMore}
+                onOpenOnboarding={() => setShowOnboarding(true)}
+              />
+            )}
 
-          {tab === "draft" && <DraftView gameflowPhase={data.gameflow_phase} />}
+            {tab === "draft" && (
+              <DraftView gameflowPhase={data.gameflow_phase} championIndex={championIndex} />
+            )}
 
-          {tab === "friends" && (
-            <FriendsView
-              defaultRegion={data.settings.region}
-              friends={data.friends}
-              onChange={handleFriendsChange}
-            />
-          )}
+            {tab === "friends" && (
+              <FriendsView
+                defaultRegion={data.settings.region}
+                friends={data.friends}
+                onChange={handleFriendsChange}
+              />
+            )}
 
-          {tab === "settings" && (
-            <SettingsView
-              settings={data.settings}
-              hasRiotKey={data.has_riot_key}
-              hasGeminiKey={data.has_gemini_key}
-              snapshotMeta={data.snapshot_meta}
-              onUpdated={loadBootstrap}
-            />
-          )}
+            {tab === "settings" && (
+              <SettingsView
+                settings={data.settings}
+                hasRiotKey={data.has_riot_key}
+                hasGeminiKey={data.has_gemini_key}
+                snapshotMeta={data.snapshot_meta}
+                onUpdated={async () => {
+                  await loadBootstrap();
+                  await loadCatalog();
+                }}
+              />
+            )}
+          </div>
         </main>
       </div>
 
@@ -188,6 +217,7 @@ export function App() {
           onComplete={async () => {
             setShowOnboarding(false);
             await loadBootstrap();
+            await loadCatalog();
           }}
           onClose={() => setShowOnboarding(false)}
         />

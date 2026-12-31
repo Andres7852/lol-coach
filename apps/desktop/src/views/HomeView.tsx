@@ -2,6 +2,7 @@ import { useState } from "react";
 import { RefreshCw, ChevronDown, Sparkles } from "lucide-react";
 import type {
   ActiveAccountState,
+  ChampionCatalogEntry,
   MasteryRecord,
   StoredMatchSummary,
   SummonerProfile,
@@ -9,12 +10,23 @@ import type {
 } from "../lib/types";
 import { formatDuration, formatQueue, parseMatchSummary } from "../lib/format";
 import { analyzeCachedMatch, askGeminiCoach, type PostGameReport } from "../lib/tauri";
+import {
+  resolveChampion,
+  SPOTLIGHT_CHAMPIONS,
+  type ChampionIndex,
+} from "../lib/champions";
+import { ChampionAvatar } from "../components/ChampionAvatar";
+import {
+  buildShowcaseItems,
+  ChampionShowcase3D,
+} from "../components/ChampionShowcase3D";
 
 interface HomeViewProps {
   accountState: ActiveAccountState;
   profile: SummonerProfile | null;
   masteries: MasteryRecord[];
   matches: StoredMatchSummary[];
+  championIndex: ChampionIndex;
   hasRiotKey: boolean;
   syncing: boolean;
   syncProgress: SyncProgressEvent | null;
@@ -28,6 +40,7 @@ export function HomeView({
   profile,
   masteries,
   matches,
+  championIndex,
   hasRiotKey,
   syncing,
   syncProgress,
@@ -40,6 +53,19 @@ export function HomeView({
   const [benchmarkMode, setBenchmarkMode] = useState<"local" | "global">("local");
   const [analyzingId, setAnalyzingId] = useState<string | null>(null);
   const [reportError, setReportError] = useState<string | null>(null);
+
+  const resolveChamp = (id: number, keyOrName?: string): ChampionCatalogEntry | null =>
+    resolveChampion(championIndex, id, keyOrName);
+
+  const showcaseItems = buildShowcaseItems(
+    masteries,
+    (id) => resolveChamp(id),
+    SPOTLIGHT_CHAMPIONS,
+    profile?.solo_rank ? `${profile.solo_rank}${profile.solo_lp != null ? ` · ${profile.solo_lp} LP` : ""}` : undefined
+  );
+
+  const topPoints = masteries[0]?.mastery_points || 1;
+  const needsSetup = accountState.state === "Unlinked" || !hasRiotKey;
 
   async function handleAnalyze(matchId: string) {
     setAnalyzingId(matchId);
@@ -76,33 +102,30 @@ export function HomeView({
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 20 }}>
-      <div className="panel-header" style={{ marginBottom: 0 }}>
-        <div>
-          <h1>Resumen de cuenta</h1>
-          <p className="muted" style={{ margin: "4px 0 0" }}>
-            {accountState.state === "Unlinked"
-              ? "Vincula tu cliente de LoL o Riot ID para sincronizar tu Elo, maestría e historial."
-              : "Historial local cacheado en SQLite — las partidas terminadas no se vuelven a consultar a Riot."}
-          </p>
-        </div>
-        <div style={{ display: "flex", gap: 10 }}>
-          {accountState.state === "Unlinked" || !hasRiotKey ? (
-            <button type="button" className="btn btn-primary" onClick={onOpenOnboarding}>
-              Configurar cuenta
-            </button>
-          ) : (
-            <button type="button" className="btn btn-primary" onClick={onSync} disabled={syncing}>
-              <RefreshCw size={15} />
-              {syncing ? "Sincronizando..." : "Sincronizar partidas"}
-            </button>
-          )}
-        </div>
-      </div>
+      {/* Interactive 3D Rotating Champion Showcase Hero */}
+      <ChampionShowcase3D
+        items={showcaseItems}
+        subtitle={
+          masteries.length > 0
+            ? "Tu vitrina de maestría · Vista 3D interactiva"
+            : "Campeones destacados · Mueve el cursor sobre la carta"
+        }
+        actionLabel={
+          needsSetup
+            ? "Configurar cuenta"
+            : syncing
+              ? "Sincronizando..."
+              : "Sincronizar partidas"
+        }
+        onActionClick={needsSetup ? onOpenOnboarding : onSync}
+      />
 
       {syncing && syncProgress && (
         <div className="panel" style={{ padding: "12px 16px" }}>
           <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12, marginBottom: 6 }}>
-            <span>Sincronizando {syncProgress.match_id}</span>
+            <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
+              <RefreshCw size={13} /> Sincronizando {syncProgress.match_id}
+            </span>
             <span className="mono">
               {syncProgress.current}/{syncProgress.total}
             </span>
@@ -153,20 +176,27 @@ export function HomeView({
       )}
 
       {report && (
-        <section className="panel">
+        <section className="panel view-enter">
           <div className="panel-header">
-            <div>
-              <h3>Análisis post-partida · {report.match_id}</h3>
-              <span className="subtle mono" style={{ fontSize: 12 }}>
-                {report.role} · CS/m {report.cs_per_min} · Visión/m {report.vision_per_min} · KP{" "}
-                {Math.round(report.kp * 100)}% · Ganks pre-10m: {report.gank_deaths_pre10} ·
-                Muertes alto coste: {report.high_cost_deaths}
-              </span>
+            <div className="champ-cell">
+              <ChampionAvatar
+                champion={resolveChamp(report.champ_id)}
+                size={46}
+                ring={report.win ? "live" : "danger"}
+              />
+              <div>
+                <h3>Análisis post-partida · {report.match_id}</h3>
+                <span className="subtle mono" style={{ fontSize: 12 }}>
+                  {report.role} · CS/m {report.cs_per_min} · Visión/m {report.vision_per_min} · KP{" "}
+                  {Math.round(report.kp * 100)}% · Ganks pre-10m: {report.gank_deaths_pre10} ·
+                  Muertes alto coste: {report.high_cost_deaths}
+                </span>
+              </div>
             </div>
             <div style={{ display: "flex", gap: 8 }}>
               <button
                 type="button"
-                className="btn"
+                className="btn btn-primary"
                 onClick={handleAiCoaching}
                 disabled={analyzingId === report.match_id}
               >
@@ -265,13 +295,13 @@ export function HomeView({
                     <th>Cola</th>
                     <th>KDA</th>
                     <th>CS</th>
-                    <th>Duración</th>
                     <th></th>
                   </tr>
                 </thead>
                 <tbody>
                   {matches.map((m) => {
                     const info = parseMatchSummary(m);
+                    const ch = info ? resolveChamp(info.championId, info.championName) : null;
                     return (
                       <tr key={m.match_id}>
                         <td>
@@ -280,24 +310,34 @@ export function HomeView({
                           </span>
                         </td>
                         <td>
-                          {info?.championName ?? `ID ${m.match_id}`}
-                          {m.has_timeline && (
-                            <span className="subtle mono" style={{ marginLeft: 6, fontSize: 10 }}>
-                              TL
-                            </span>
-                          )}
+                          <div className="champ-cell">
+                            <ChampionAvatar
+                              champion={ch}
+                              fallbackName={info?.championName}
+                              size={32}
+                              ring={info?.win ? "live" : "danger"}
+                            />
+                            <div>
+                              <strong style={{ fontSize: 13 }}>
+                                {ch?.name ?? info?.championName ?? `ID ${m.match_id}`}
+                              </strong>
+                              <div className="subtle mono" style={{ fontSize: 10 }}>
+                                {formatDuration(m.duration_sec)}
+                                {m.has_timeline ? " · TL" : ""}
+                              </div>
+                            </div>
+                          </div>
                         </td>
                         <td className="muted">{formatQueue(m.queue_id)}</td>
                         <td className="mono">
                           {info ? `${info.kills}/${info.deaths}/${info.assists}` : "—"}
                         </td>
                         <td className="mono">{info?.cs ?? "—"}</td>
-                        <td className="mono muted">{formatDuration(m.duration_sec)}</td>
                         <td>
                           <button
                             type="button"
                             className="btn"
-                            style={{ padding: "4px 8px", fontSize: 12 }}
+                            style={{ padding: "4px 9px", fontSize: 12 }}
                             disabled={analyzingId === m.match_id}
                             onClick={() => handleAnalyze(m.match_id)}
                           >
@@ -327,26 +367,51 @@ export function HomeView({
             </span>
           </div>
           {masteries.length === 0 ? (
-            <p className="muted">Sincroniza tu cuenta para ver tus maestrías principales.</p>
+            <p className="muted">Sincroniza tu cuenta para ver tus campeones e íconos principales.</p>
           ) : (
-            <table className="table-clean">
-              <thead>
-                <tr>
-                  <th>Champ ID</th>
-                  <th>Nivel</th>
-                  <th>Puntos</th>
-                </tr>
-              </thead>
-              <tbody>
-                {masteries.map((row) => (
-                  <tr key={row.champ_id}>
-                    <td className="mono">#{row.champ_id}</td>
-                    <td className="mono">M{row.mastery_level}</td>
-                    <td className="mono">{row.mastery_points.toLocaleString("es-MX")}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+            <div className="mastery-grid">
+              {masteries.slice(0, 8).map((row, idx) => {
+                const ch = resolveChamp(row.champ_id);
+                const pct = Math.max(8, Math.round((row.mastery_points / topPoints) * 100));
+                return (
+                  <div
+                    key={row.champ_id}
+                    className="mastery-card"
+                    style={{ animationDelay: `${idx * 45}ms` }}
+                  >
+                    <ChampionAvatar
+                      champion={ch}
+                      fallbackName={`#${row.champ_id}`}
+                      size={44}
+                      ring={idx === 0 ? "accent" : "none"}
+                    />
+                    <div style={{ flex: 1, minWidth: 0 }}>
+                      <div style={{ display: "flex", justifyContent: "space-between", gap: 6 }}>
+                        <strong
+                          style={{
+                            fontSize: 13,
+                            whiteSpace: "nowrap",
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                          }}
+                        >
+                          {ch?.name ?? `#${row.champ_id}`}
+                        </strong>
+                        <span className="mono" style={{ fontSize: 11, color: "var(--accent)" }}>
+                          M{row.mastery_level}
+                        </span>
+                      </div>
+                      <div className="subtle mono" style={{ fontSize: 11 }}>
+                        {row.mastery_points.toLocaleString("es-MX")} pts
+                      </div>
+                      <div className="mastery-bar-track">
+                        <div className="mastery-bar-fill" style={{ width: `${pct}%` }} />
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
           )}
         </section>
       </div>

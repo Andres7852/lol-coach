@@ -4,6 +4,7 @@ import type {
   ActiveAccountState,
   AppSettings,
   BootstrapPayload,
+  ChampionCatalogEntry,
   FriendEntry,
   SanitizedChampSelect,
   StoredMatchSummary,
@@ -201,6 +202,9 @@ export const getPremadeTeamPlans = (
     enemies,
     bannedIds,
   });
+
+export const getChampionCatalog = () =>
+  invoke<ChampionCatalogEntry[]>("get_champion_catalog");
 
 export const importLolCoachRunes = (payload: {
   primary_style_id: number;

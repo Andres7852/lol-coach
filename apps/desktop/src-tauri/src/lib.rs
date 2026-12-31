@@ -48,6 +48,19 @@ pub struct AppState {
     pub secrets: Arc<dyn SecretStore>,
     pub external_http: reqwest::Client,
     pub download_http: reqwest::Client,
+    pub catalog_cache: Arc<Mutex<Option<Vec<ChampionCatalogEntry>>>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChampionCatalogEntry {
+    pub champ_id: i64,
+    pub key_name: String,
+    pub name: String,
+    pub title: String,
+    pub damage_hint: String,
+    pub icon_url: String,
+    pub splash_url: String,
+    pub loading_url: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -671,6 +684,162 @@ async fn analyze_cached_match(
     Ok(report)
 }
 
+fn build_ddragon_urls(version: &str, key_name: &str) -> (String, String, String) {
+    let icon = format!("https://ddragon.leagueoflegends.com/cdn/{version}/img/champion/{key_name}.png");
+    let splash = format!("https://ddragon.leagueoflegends.com/cdn/img/champion/splash/{key_name}_0.jpg");
+    let loading = format!("https://ddragon.leagueoflegends.com/cdn/img/champion/loading/{key_name}_0.jpg");
+    (icon, splash, loading)
+}
+
+fn read_catalog_from_snapshot(snap_path: &std::path::Path) -> Option<Vec<ChampionCatalogEntry>> {
+    if !snap_path.is_file() {
+        return None;
+    }
+    let conn = Connection::open_with_flags(
+        snap_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+    let mut stmt = conn
+        .prepare("SELECT champ_id, key_name, name, title, damage_hint, icon_url FROM champions ORDER BY name ASC")
+        .ok()?;
+    let rows = stmt
+        .query_map([], |r| {
+            let key_name: String = r.get(1)?;
+            let icon_url: String = r.get(5)?;
+            let (_, splash_url, loading_url) = build_ddragon_urls("latest", &key_name);
+            Ok(ChampionCatalogEntry {
+                champ_id: r.get(0)?,
+                key_name,
+                name: r.get(2)?,
+                title: r.get(3)?,
+                damage_hint: r.get(4)?,
+                icon_url,
+                splash_url,
+                loading_url,
+            })
+        })
+        .ok()?
+        .filter_map(Result::ok)
+        .collect::<Vec<_>>();
+    if rows.is_empty() {
+        None
+    } else {
+        Some(rows)
+    }
+}
+
+async fn fetch_catalog_from_ddragon(http: &reqwest::Client) -> Result<Vec<ChampionCatalogEntry>, String> {
+    let versions: Vec<String> = http
+        .get("https://ddragon.leagueoflegends.com/api/versions.json")
+        .send()
+        .await
+        .map_err(|e| e.to_string())?
+        .json()
+        .await
+        .map_err(|e| e.to_string())?;
+    let version = versions
+        .first()
+        .cloned()
+        .ok_or_else(|| "Data Dragon no devolvió versiones.".to_string())?;
+    let raw: serde_json::Value = http
+        .get(format!(
+            "https://ddragon.leagueoflegends.com/cdn/{version}/data/es_MX/champion.json"
+        ))
+        .send()
+        .await
+        .map_err(|e| e.to_string())?
+        .json()
+        .await
+        .map_err(|e| e.to_string())?;
+    let data = raw
+        .get("data")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| "Formato inesperado de champion.json".to_string())?;
+
+    let mut out = Vec::with_capacity(data.len());
+    for entry in data.values() {
+        let Some(champ_id) = entry
+            .get("key")
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.parse::<i64>().ok())
+        else {
+            continue;
+        };
+        let key_name = entry
+            .get("id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        if key_name.is_empty() {
+            continue;
+        }
+        let attack = entry
+            .get("info")
+            .and_then(|i| i.get("attack"))
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        let magic = entry
+            .get("info")
+            .and_then(|i| i.get("magic"))
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        let damage_hint = if attack >= 6 && magic >= 6 {
+            "HYBRID"
+        } else if magic > attack {
+            "AP"
+        } else {
+            "AD"
+        };
+        let (icon_url, splash_url, loading_url) = build_ddragon_urls(&version, &key_name);
+        out.push(ChampionCatalogEntry {
+            champ_id,
+            key_name,
+            name: entry
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            title: entry
+                .get("title")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            damage_hint: damage_hint.to_string(),
+            icon_url,
+            splash_url,
+            loading_url,
+        });
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(out)
+}
+
+#[tauri::command]
+async fn get_champion_catalog(
+    state: State<'_, AppState>,
+) -> Result<Vec<ChampionCatalogEntry>, String> {
+    {
+        let _guard = state.snapshot_lock.read().await;
+        if let Some(entries) = read_catalog_from_snapshot(&state.data_dir.join("snapshot.db")) {
+            if let Ok(mut cache) = state.catalog_cache.lock() {
+                *cache = Some(entries.clone());
+            }
+            return Ok(entries);
+        }
+    }
+    if let Ok(cache) = state.catalog_cache.lock() {
+        if let Some(ref entries) = *cache {
+            return Ok(entries.clone());
+        }
+    }
+    let fetched = fetch_catalog_from_ddragon(&state.external_http).await?;
+    if let Ok(mut cache) = state.catalog_cache.lock() {
+        *cache = Some(fetched.clone());
+    }
+    Ok(fetched)
+}
+
 pub fn run() {
     tauri::Builder::default()
         .setup(|app| {
@@ -698,6 +867,7 @@ pub fn run() {
                 secrets: Arc::new(OsKeyringStore),
                 external_http,
                 download_http,
+                catalog_cache: Arc::new(Mutex::new(None)),
             });
             Ok(())
         })
@@ -720,6 +890,7 @@ pub fn run() {
             get_dynamic_build,
             ask_gemini_coach,
             analyze_cached_match,
+            get_champion_catalog,
         ])
         .run(tauri::generate_context!())
         .expect("error running LoL AI Coach desktop app");

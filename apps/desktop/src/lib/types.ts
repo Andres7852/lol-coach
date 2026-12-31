@@ -13,6 +13,17 @@ export interface SnapshotMeta {
   built_at: string;
 }
 
+export interface ChampionCatalogEntry {
+  champ_id: number;
+  key_name: string;
+  name: string;
+  title: string;
+  damage_hint: string;
+  icon_url: string;
+  splash_url: string;
+  loading_url: string;
+}
+
 export interface LcuSummoner {
   puuid: string;
   game_name: string;
