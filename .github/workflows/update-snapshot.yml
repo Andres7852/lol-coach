@@ -1,0 +1,61 @@
+name: Update Snapshot
+
+on:
+  schedule:
+    - cron: "0 9 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: "pipeline/requirements.txt"
+
+      - name: Install pipeline dependencies
+        run: pip install -r pipeline/requirements.txt
+
+      - name: Run pipeline tests
+        run: pytest tests/pipeline -q
+
+      - name: Restore rolling Match-V5 cache
+        uses: actions/cache@v4
+        with:
+          path: cache/rolling_matches.jsonl
+          key: rolling-matches-${{ github.run_id }}
+          restore-keys: |
+            rolling-matches-
+
+      - name: Build snapshot
+        env:
+          RIOT_API_KEY: ${{ secrets.RIOT_API_KEY }}
+        run: |
+          if [ -z "$RIOT_API_KEY" ]; then
+            echo "RIOT_API_KEY secret not set; building static + pro snapshot only."
+            python -m pipeline.build_snapshot --out dist --cache cache/rolling_matches.jsonl --skip-riot
+          else
+            python -m pipeline.build_snapshot --out dist --cache cache/rolling_matches.jsonl
+          fi
+
+      - name: Publish snapshot-latest release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view snapshot-latest >/dev/null 2>&1; then
+            gh release upload snapshot-latest dist/snapshot.db.zst dist/manifest.json --clobber
+          else
+            gh release create snapshot-latest dist/snapshot.db.zst dist/manifest.json \
+              --title "Latest Patch Snapshot" \
+              --notes "Automated daily snapshot of Data Dragon, pro games (Leaguepedia), and aggregated Match-V5 stats." \
+              --latest=false
+          fi
