@@ -225,11 +225,14 @@ export function DraftView({
       const spellsPayload: [number, number] | null =
         opt.spells.length >= 2 ? [opt.spells[0], opt.spells[1]] : null;
       const itemSetPayload =
-        opt.core_items.length > 0 || opt.situational_items.length > 0
+        opt.core_items.length > 0 || opt.alternate_items.length > 0
           ? {
               champ_id: selectedBuild.champ_id,
               title: `LoL AI Coach · ${champName} (${opt.label})`,
+              starting_items: opt.starting_items,
               core_items: opt.core_items,
+              alternate_items: opt.alternate_items.map((a) => a.item_id),
+              potions_optionals: opt.potions_optionals,
               situational_items: opt.situational_items,
             }
           : null;
@@ -704,16 +707,16 @@ export function DraftView({
                   </div>
                 )}
 
-                {/* Core Items */}
-                {opt.core_items.length > 0 && (
+                {/* Block 1: Starting Items */}
+                {opt.starting_items.length > 0 && (
                   <div className="asset-row">
-                    <span className="asset-label">Core</span>
+                    <span className="asset-label">Starting Items</span>
                     <div className="asset-icons">
-                      {opt.core_items.map((iid) => {
+                      {opt.starting_items.map((iid, idx) => {
                         const it = loadoutAssets?.items[iid];
                         return (
                           <img
-                            key={iid}
+                            key={`start-${iid}-${idx}`}
                             className="asset-icon"
                             src={
                               it?.icon_url ??
@@ -728,16 +731,64 @@ export function DraftView({
                   </div>
                 )}
 
-                {/* Situational Items */}
-                {opt.situational_items.length > 0 && (
+                {/* Block 2: Item Build */}
+                {opt.core_items.length > 0 && (
                   <div className="asset-row">
-                    <span className="asset-label">Situacional</span>
+                    <span className="asset-label">Item Build</span>
                     <div className="asset-icons">
-                      {opt.situational_items.map((iid) => {
+                      {opt.core_items.map((iid, idx) => {
                         const it = loadoutAssets?.items[iid];
                         return (
                           <img
-                            key={iid}
+                            key={`core-${iid}-${idx}`}
+                            className="asset-icon"
+                            src={
+                              it?.icon_url ??
+                              `https://ddragon.leagueoflegends.com/cdn/${loadoutAssets?.patch ?? "16.24.1"}/img/item/${iid}.png`
+                            }
+                            alt={it?.name ?? `Item ${iid}`}
+                            title={it?.name ?? `Item ${iid}`}
+                          />
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {/* Block 3: Alternate Items (enemy-specific counters) */}
+                {opt.alternate_items.length > 0 && (
+                  <div className="asset-row">
+                    <span className="asset-label">Alternate Items (vs enemigos)</span>
+                    <div className="asset-icons">
+                      {opt.alternate_items.map((alt, idx) => {
+                        const it = loadoutAssets?.items[alt.item_id];
+                        return (
+                          <img
+                            key={`alt-${alt.item_id}-${idx}`}
+                            className="asset-icon"
+                            src={
+                              it?.icon_url ??
+                              `https://ddragon.leagueoflegends.com/cdn/${loadoutAssets?.patch ?? "16.24.1"}/img/item/${alt.item_id}.png`
+                            }
+                            alt={it?.name ?? `Item ${alt.item_id}`}
+                            title={`${it?.name ?? `Item ${alt.item_id}`} — ${alt.reason}`}
+                          />
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {/* Block 4: Potions & Optionals */}
+                {opt.potions_optionals.length > 0 && (
+                  <div className="asset-row">
+                    <span className="asset-label">Potions & Optionals</span>
+                    <div className="asset-icons">
+                      {opt.potions_optionals.map((iid, idx) => {
+                        const it = loadoutAssets?.items[iid];
+                        return (
+                          <img
+                            key={`pot-${iid}-${idx}`}
                             className="asset-icon"
                             src={
                               it?.icon_url ??

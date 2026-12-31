@@ -12,6 +12,12 @@ pub struct RunePageOption {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AlternateItemHint {
+    pub item_id: i64,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BuildOption {
     pub option_index: usize,
     pub label: String,
@@ -20,7 +26,10 @@ pub struct BuildOption {
     pub winrate: f64,
     pub runes: Option<RunePageOption>,
     pub spells: Vec<i64>,
+    pub starting_items: Vec<i64>,
     pub core_items: Vec<i64>,
+    pub alternate_items: Vec<AlternateItemHint>,
+    pub potions_optionals: Vec<i64>,
     pub situational_items: Vec<i64>,
 }
 
@@ -38,6 +47,165 @@ pub struct DynamicBuildRecommendation {
     pub situational_items_json: String,
     pub situational_notes: Vec<String>,
     pub options: Vec<BuildOption>,
+}
+
+#[derive(Debug, Clone)]
+struct ChampProfile {
+    damage_hint: String,
+    tags: String,
+    defense_stat: i64,
+}
+
+fn load_champ_profile(conn: &Connection, champ_id: i64) -> Option<ChampProfile> {
+    conn.query_row(
+        "SELECT damage_hint, tags_json, defense_stat FROM champions WHERE champ_id = ?1",
+        [champ_id],
+        |r| {
+            Ok(ChampProfile {
+                damage_hint: r.get(0)?,
+                tags: r.get(1)?,
+                defense_stat: r.get(2)?,
+            })
+        },
+    )
+    .optional()
+    .ok()
+    .flatten()
+}
+
+fn is_ap_champ(profile: Option<&ChampProfile>) -> bool {
+    profile.map(|p| p.damage_hint == "AP").unwrap_or(false)
+}
+
+fn default_starting_items(role: &str, profile: Option<&ChampProfile>) -> Vec<i64> {
+    match role {
+        "JUNGLE" => vec![1102, 2003],        // Gustwalker Hatchling + Health Potion
+        "UTILITY" => vec![3865, 2003, 2003], // World Atlas + 2 Health Potions
+        "BOTTOM" => vec![1055, 2003],        // Doran's Blade + Health Potion
+        _ => {
+            if is_ap_champ(profile) {
+                vec![1056, 2003, 2003] // Doran's Ring + 2 Health Potions
+            } else {
+                vec![1055, 2003] // Doran's Blade + Health Potion
+            }
+        }
+    }
+}
+
+fn default_potions_optionals(role: &str, profile: Option<&ChampProfile>) -> Vec<i64> {
+    let mut items = vec![2003, 2031, 2055]; // Health Potion, Refillable, Control Ward
+    if is_ap_champ(profile) {
+        items.push(2139); // Elixir of Sorcery
+        if role != "UTILITY" {
+            items.push(1082); // Dark Seal
+        }
+    } else {
+        items.push(2140); // Elixir of Wrath
+        items.push(2138); // Elixir of Iron
+        if role == "BOTTOM" || role == "TOP" {
+            items.push(1083); // Cull
+        }
+    }
+    items
+}
+
+fn build_counter_alternate_items(
+    conn: &Connection,
+    my_profile: Option<&ChampProfile>,
+    enemy_champ_ids: &[i64],
+    base_situational: &[i64],
+    core_items: &[i64],
+) -> Vec<AlternateItemHint> {
+    let mut hints: Vec<AlternateItemHint> = Vec::new();
+    let mut seen: std::collections::HashSet<i64> = core_items.iter().copied().collect();
+    let ap_user = is_ap_champ(my_profile);
+
+    let mut push_hint = |id: i64, reason: String| {
+        if id > 0 && seen.insert(id) {
+            hints.push(AlternateItemHint { item_id: id, reason });
+        }
+    };
+
+    let mut ap_enemies: Vec<String> = Vec::new();
+    let mut ad_enemies: Vec<String> = Vec::new();
+    let mut tank_enemies: Vec<String> = Vec::new();
+    let mut assassin_enemies: Vec<String> = Vec::new();
+
+    for &cid in enemy_champ_ids {
+        if cid <= 0 {
+            continue;
+        }
+        let row: Option<(String, String, String, i64)> = conn
+            .query_row(
+                "SELECT name, damage_hint, tags_json, defense_stat FROM champions WHERE champ_id = ?1",
+                [cid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        let Some((name, dmg, tags, def)) = row else {
+            continue;
+        };
+        if dmg == "AP" {
+            ap_enemies.push(name.clone());
+        } else if dmg == "AD" {
+            ad_enemies.push(name.clone());
+        }
+        if def >= 7 || tags.contains("Tank") {
+            tank_enemies.push(name.clone());
+        }
+        if tags.contains("Assassin") {
+            assassin_enemies.push(name);
+        }
+    }
+
+    // Enemy-specific counter items tailored to AP vs AD champion class.
+    if !tank_enemies.is_empty() {
+        let who = tank_enemies.iter().take(2).cloned().collect::<Vec<_>>().join(", ");
+        if ap_user {
+            push_hint(3135, format!("Penetración mágica vs tanques ({who})"));
+            push_hint(6653, format!("Daño por vida máxima vs {who}"));
+        } else {
+            push_hint(3036, format!("Penetración armadura vs tanques ({who})"));
+            push_hint(3153, format!("Daño por vida máxima vs {who}"));
+        }
+    }
+    if ap_enemies.len() >= 2 {
+        let who = ap_enemies.iter().take(2).cloned().collect::<Vec<_>>().join(", ");
+        if ap_user {
+            push_hint(3102, format!("Escudo anti-hechizo/MR vs AP ({who})"));
+        } else {
+            push_hint(3156, format!("Resistencia mágica + escudo vs AP ({who})"));
+            push_hint(3091, format!("Velocidad de ataque + MR vs AP ({who})"));
+        }
+    }
+    if ad_enemies.len() >= 2 || !assassin_enemies.is_empty() {
+        let who = if !assassin_enemies.is_empty() {
+            assassin_enemies.iter().take(2).cloned().collect::<Vec<_>>().join(", ")
+        } else {
+            ad_enemies.iter().take(2).cloned().collect::<Vec<_>>().join(", ")
+        };
+        if ap_user {
+            push_hint(3157, format!("Zhonya para evitar burst de {who}"));
+        } else {
+            push_hint(3026, format!("Ángel Guardián vs burst de {who}"));
+        }
+    }
+    // Always include anti-heal option when facing bruisers/enchanters or general team utility.
+    if ap_user {
+        push_hint(3165, "Corta-curas (Morello) vs curaciones rivales".to_string());
+    } else {
+        push_hint(3033, "Corta-curas (Recordatorio Mortal) vs curaciones rivales".to_string());
+    }
+
+    // Also include empirical situational items from KR/EUW high-Elo games for this champion.
+    for &iid in base_situational {
+        push_hint(iid, "Alternativa frecuente en KR/EUW Master+".to_string());
+    }
+
+    hints.truncate(6);
+    hints
 }
 
 fn parse_rune_pages(raw: &str) -> Vec<RunePageOption> {
@@ -90,6 +258,10 @@ fn parse_id_lists(raw: &str, key: &str) -> Vec<Vec<i64>> {
 }
 
 fn build_options_from_row(
+    conn: &Connection,
+    role: &str,
+    my_profile: Option<&ChampProfile>,
+    enemy_team_ids: &[i64],
     label_prefix: &str,
     scope: &str,
     games: i64,
@@ -114,6 +286,9 @@ fn build_options_from_row(
     }
 
     let names = ["Más popular (Meta)", "Variante agresiva / Flex", "Opción situacional"];
+    let starting = default_starting_items(role, my_profile);
+    let potions = default_potions_optionals(role, my_profile);
+
     let mut out = Vec::with_capacity(count);
     for i in 0..count {
         let runes = rune_list.get(i).or_else(|| rune_list.first()).cloned();
@@ -127,11 +302,28 @@ fn build_options_from_row(
             .or_else(|| core_list.first())
             .cloned()
             .unwrap_or_default();
-        let situational_items = sit_list
+        let raw_sit = sit_list
             .get(i)
             .or_else(|| sit_list.first())
             .cloned()
             .unwrap_or_default();
+
+        // Combine empirical core + situational items for a richer 5-6 item "Item Build" block.
+        let mut full_item_build = core_items.clone();
+        for &iid in &raw_sit {
+            if !full_item_build.contains(&iid) && full_item_build.len() < 6 {
+                full_item_build.push(iid);
+            }
+        }
+
+        let alternate_items = build_counter_alternate_items(
+            conn,
+            my_profile,
+            enemy_team_ids,
+            &raw_sit,
+            &full_item_build,
+        );
+
         let label = if label_prefix.is_empty() {
             names.get(i).copied().unwrap_or("Alternativa").to_string()
         } else if i == 0 {
@@ -139,6 +331,7 @@ fn build_options_from_row(
         } else {
             names.get(i).copied().unwrap_or("Alternativa").to_string()
         };
+
         out.push(BuildOption {
             option_index: i + 1,
             label,
@@ -147,8 +340,11 @@ fn build_options_from_row(
             winrate,
             runes,
             spells,
-            core_items,
-            situational_items,
+            starting_items: starting.clone(),
+            core_items: full_item_build,
+            alternate_items,
+            potions_optionals: potions.clone(),
+            situational_items: raw_sit,
         });
     }
     out
@@ -164,24 +360,15 @@ pub fn compute_situational_notes(conn: &Connection, enemy_champ_ids: &[i64]) -> 
         if cid <= 0 {
             continue;
         }
-        let row: Option<(String, String, i64)> = conn
-            .query_row(
-                "SELECT damage_hint, tags_json, defense_stat FROM champions WHERE champ_id = ?1",
-                [cid],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()
-            .ok()
-            .flatten();
-        let Some((dmg, tags_raw, def)) = row else {
+        let Some(p) = load_champ_profile(conn, cid) else {
             continue;
         };
-        match dmg.as_str() {
+        match p.damage_hint.as_str() {
             "AP" => ap_count += 1,
             "AD" => ad_count += 1,
             _ => {}
         }
-        if def >= 7 || tags_raw.contains("Tank") {
+        if p.defense_stat >= 7 || p.tags.contains("Tank") {
             tank_count += 1;
         }
     }
@@ -230,6 +417,8 @@ pub fn recommend_build(
         .flatten()
     };
 
+    let my_profile = load_champ_profile(conn, champ_id);
+
     // Prefer GLOBAL_HIGH (KR/EUW1 Master+); fall back to LA1 if global snapshot lacks this pick.
     let (chosen_enemy, scope, row) = if let Some(eid) = lane_enemy_id {
         match query_row("GLOBAL_HIGH", eid) {
@@ -253,6 +442,10 @@ pub fn recommend_build(
     };
 
     let mut options = build_options_from_row(
+        conn,
+        role,
+        my_profile.as_ref(),
+        enemy_team_ids,
         if chosen_enemy > 0 { "Top vs Matchup" } else { "Más popular (KR/EUW)" },
         scope,
         row.4,
@@ -263,7 +456,6 @@ pub fn recommend_build(
         &row.3,
     );
 
-    // If matchup was used as primary, append up to 2 general KR/EUW variants to fill 3 total options.
     if chosen_enemy > 0 && options.len() < 3 {
         if let Some(gen) = query_row("GLOBAL_HIGH", 0) {
             let gen_wr = if gen.4 > 0 {
@@ -272,6 +464,10 @@ pub fn recommend_build(
                 50.0
             };
             let extra = build_options_from_row(
+                conn,
+                role,
+                my_profile.as_ref(),
+                enemy_team_ids,
                 "Meta general (KR/EUW)",
                 "General por rol (KR/EUW Master+)",
                 gen.4,
@@ -291,7 +487,6 @@ pub fn recommend_build(
         }
     }
 
-    // Pad with LA1 variant if we still have fewer than 3 options.
     if options.len() < 3 && scope != "Regional (LA1)" {
         if let Some(la) = query_row("LA1", 0) {
             let la_wr = if la.4 > 0 {
@@ -299,7 +494,20 @@ pub fn recommend_build(
             } else {
                 50.0
             };
-            let extra = build_options_from_row("Variante LAN (LA1)", "Regional (LA1)", la.4, la_wr, &la.0, &la.1, &la.2, &la.3);
+            let extra = build_options_from_row(
+                conn,
+                role,
+                my_profile.as_ref(),
+                enemy_team_ids,
+                "Variante LAN (LA1)",
+                "Regional (LA1)",
+                la.4,
+                la_wr,
+                &la.0,
+                &la.1,
+                &la.2,
+                &la.3,
+            );
             if let Some(mut first) = extra.into_iter().next() {
                 first.option_index = options.len() + 1;
                 options.push(first);
@@ -342,6 +550,7 @@ mod tests {
                 rune_pages_json TEXT, spells_json TEXT, core_items_json TEXT,
                 situational_items_json TEXT, games INTEGER, wins INTEGER
             );
+            INSERT INTO champions VALUES (103,'Ahri','Ahri','','["Mage"]','AP',3,8,4,'');
             INSERT INTO champions VALUES (1,'AP1','AP1','','["Mage"]','AP',2,8,3,'');
             INSERT INTO champions VALUES (2,'AP2','AP2','','["Tank","Mage"]','AP',2,7,8,'');
             INSERT INTO champions VALUES (3,'AP3','AP3','','["Tank"]','AP',2,6,9,'');
@@ -363,7 +572,9 @@ mod tests {
         assert_eq!(rec.enemy_champ_id, 0);
         assert_eq!(rec.winrate, 55.0);
         assert_eq!(rec.options.len(), 2);
-        assert_eq!(rec.options[0].core_items, vec![6655, 3020, 3089]);
+        assert!(!rec.options[0].starting_items.is_empty());
+        assert!(!rec.options[0].potions_optionals.is_empty());
+        assert!(rec.options[0].alternate_items.iter().any(|a| a.item_id == 3102 || a.item_id == 3135));
         assert!(rec.situational_notes.iter().any(|n| n.contains("AP")));
         assert!(rec.situational_notes.iter().any(|n| n.contains("tanques")));
     }

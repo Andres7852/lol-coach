@@ -14,15 +14,21 @@ local_benchmark_tiers:
   - "GOLD"
 
 pro_leagues:
+  - "Worlds"
+  - "MSI"
   - "LCK"
   - "LPL"
   - "LEC"
   - "LTA North"
   - "LTA South"
   - "LCS"
+  - "Demacia Cup"
+  - "CBLOL"
+  - "EM "
 
-pro_lookback_days: 30
-# 40 matches per job keeps daily runs ~5-6 min while accumulating hundreds of matches per patch in cache.
-max_matches_per_region_run: 40
+# 150 days captures Worlds, Demacia Cup, and full regional playoffs even during offseason.
+pro_lookback_days: 150
+# Runs every 3 hours (8x/day) on public GitHub Actions; accumulates thousands of matches per patch.
+max_matches_per_region_run: 50
 min_game_duration_sec: 300
 rolling_patches_to_keep: 2

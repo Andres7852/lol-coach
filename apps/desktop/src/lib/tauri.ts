@@ -90,6 +90,11 @@ export interface RunePageOption {
   games: number;
 }
 
+export interface AlternateItemHint {
+  item_id: number;
+  reason: string;
+}
+
 export interface BuildOption {
   option_index: number;
   label: string;
@@ -98,7 +103,10 @@ export interface BuildOption {
   winrate: number;
   runes: RunePageOption | null;
   spells: number[];
+  starting_items: number[];
   core_items: number[];
+  alternate_items: AlternateItemHint[];
+  potions_optionals: number[];
   situational_items: number[];
 }
 
@@ -299,7 +307,10 @@ export const importFullLoadout = (payload: {
   itemSet?: {
     champ_id: number;
     title: string;
+    starting_items?: number[];
     core_items: number[];
+    alternate_items?: number[];
+    potions_optionals?: number[];
     situational_items: number[];
   } | null;
   flashKey?: "D" | "F" | null;

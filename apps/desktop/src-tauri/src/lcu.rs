@@ -168,7 +168,14 @@ pub struct RuneImportOutcome {
 pub struct ItemSetPayload {
     pub champ_id: i64,
     pub title: String,
+    #[serde(default)]
+    pub starting_items: Vec<i64>,
     pub core_items: Vec<i64>,
+    #[serde(default)]
+    pub alternate_items: Vec<i64>,
+    #[serde(default)]
+    pub potions_optionals: Vec<i64>,
+    #[serde(default)]
     pub situational_items: Vec<i64>,
 }
 
@@ -657,28 +664,47 @@ impl LcuClient {
             })
         };
 
+        let make_block = |title: &str, ids: &[i64]| -> Option<serde_json::Value> {
+            let mut counts: Vec<(i64, i64)> = Vec::new();
+            for &id in ids {
+                if id <= 0 {
+                    continue;
+                }
+                if let Some(entry) = counts.iter_mut().find(|(eid, _)| *eid == id) {
+                    entry.1 += 1;
+                } else {
+                    counts.push((id, 1));
+                }
+            }
+            if counts.is_empty() {
+                return None;
+            }
+            Some(serde_json::json!({
+                "type": title,
+                "items": counts
+                    .into_iter()
+                    .map(|(id, count)| serde_json::json!({ "id": id.to_string(), "count": count }))
+                    .collect::<Vec<_>>()
+            }))
+        };
+
         let mut blocks = Vec::new();
-        if !payload.core_items.is_empty() {
-            blocks.push(serde_json::json!({
-                "type": "Core Build (LoL AI Coach)",
-                "items": payload
-                    .core_items
-                    .iter()
-                    .filter(|&&id| id > 0)
-                    .map(|id| serde_json::json!({ "id": id.to_string(), "count": 1 }))
-                    .collect::<Vec<_>>()
-            }));
+        if let Some(b) = make_block("Starting Items", &payload.starting_items) {
+            blocks.push(b);
         }
-        if !payload.situational_items.is_empty() {
-            blocks.push(serde_json::json!({
-                "type": "Situacionales / Matchup",
-                "items": payload
-                    .situational_items
-                    .iter()
-                    .filter(|&&id| id > 0)
-                    .map(|id| serde_json::json!({ "id": id.to_string(), "count": 1 }))
-                    .collect::<Vec<_>>()
-            }));
+        if let Some(b) = make_block("Item Build", &payload.core_items) {
+            blocks.push(b);
+        }
+        let alt_source = if !payload.alternate_items.is_empty() {
+            &payload.alternate_items
+        } else {
+            &payload.situational_items
+        };
+        if let Some(b) = make_block("Alternate Items", alt_source) {
+            blocks.push(b);
+        }
+        if let Some(b) = make_block("Potions & Optionals", &payload.potions_optionals) {
+            blocks.push(b);
         }
 
         let new_set = serde_json::json!({
