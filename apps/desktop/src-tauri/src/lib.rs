@@ -1,0 +1,671 @@
+pub mod account_link;
+pub mod build_engine;
+pub mod draft_engine;
+pub mod gemini_client;
+pub mod keyring_store;
+pub mod lcu;
+pub mod postgame;
+pub mod riot_api;
+pub mod snapshot_sync;
+pub mod sync_service;
+pub mod team_optimizer;
+pub mod user_db;
+
+use crate::account_link::{resolve_active_account, ActiveAccountState, SavedAccountRef};
+use crate::build_engine::{recommend_build, DynamicBuildRecommendation};
+use crate::draft_engine::{recommend_draft, DraftCandidate, DraftInput, ScoringWeights};
+use crate::gemini_client::generate_coaching_text;
+use crate::postgame::{analyze_match, PostGameReport};
+use crate::team_optimizer::{optimize_premade_picks, PremadeSlot, TeamDraftPlan};
+use crate::keyring_store::{OsKeyringStore, SecretStore, KEY_GEMINI_API, KEY_RIOT_API};
+use crate::lcu::{
+    default_lockfile_paths, discover_lockfile, GameflowPhase, LcuClient, LcuSummoner,
+    RuneImportOutcome, RunePagePayload, SanitizedChampSelect,
+};
+use crate::riot_api::RiotApiClient;
+use crate::snapshot_sync::{read_local_snapshot_meta, sync_snapshot_if_newer, SnapshotMeta, SyncStatus};
+use crate::sync_service::{
+    sync_friend_pool, sync_profile_and_matches, SyncSummary, DEFAULT_EAGER_TIMELINE_COUNT,
+    DEFAULT_INITIAL_MATCH_COUNT,
+};
+use crate::user_db::{
+    delete_friend, get_profile, list_friends, list_recent_matches, list_top_masteries,
+    load_settings, open_user_db, save_settings, upsert_friend, AppSettings, FriendEntry,
+    MasteryRecord, StoredMatchSummary, SummonerProfile,
+};
+use rusqlite::Connection;
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use tokio::sync::RwLock;
+use tauri::{AppHandle, Emitter, Manager, State};
+
+pub struct AppState {
+    pub db: Arc<Mutex<Connection>>,
+    pub snapshot_lock: Arc<RwLock<()>>,
+    pub data_dir: PathBuf,
+    pub secrets: Arc<dyn SecretStore>,
+    pub external_http: reqwest::Client,
+    pub download_http: reqwest::Client,
+}
+
+#[derive(Debug, Serialize)]
+pub struct BootstrapPayload {
+    pub settings: AppSettings,
+    pub has_riot_key: bool,
+    pub has_gemini_key: bool,
+    pub snapshot_meta: Option<SnapshotMeta>,
+    pub account_state: ActiveAccountState,
+    pub profile: Option<SummonerProfile>,
+    pub top_masteries: Vec<MasteryRecord>,
+    pub recent_matches: Vec<StoredMatchSummary>,
+    pub friends: Vec<FriendEntry>,
+    pub gameflow_phase: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+struct SyncProgressEvent {
+    current: usize,
+    total: usize,
+    match_id: String,
+}
+
+async fn probe_lcu_summoner() -> Option<(LcuSummoner, GameflowPhase)> {
+    let info = discover_lockfile(&default_lockfile_paths())?;
+    let client = LcuClient::new(info).ok()?;
+    let summoner = client.get_current_summoner().await.ok()?;
+    let phase = client.get_gameflow_phase().await.unwrap_or(GameflowPhase::None);
+    Some((summoner, phase))
+}
+
+#[tauri::command]
+async fn get_bootstrap(state: State<'_, AppState>) -> Result<BootstrapPayload, String> {
+    let (settings, saved_ref) = {
+        let conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let s = load_settings(&conn).map_err(|e| e.to_string())?;
+        let r = match (&s.saved_puuid, &s.saved_riot_id) {
+            (Some(p), Some(rid)) => Some(SavedAccountRef {
+                puuid: p.clone(),
+                riot_id: rid.clone(),
+                region: s.region.clone(),
+            }),
+            _ => None,
+        };
+        (s, r)
+    };
+
+    let lcu_probe = probe_lcu_summoner().await;
+    let phase = lcu_probe
+        .as_ref()
+        .map(|(_, p)| format!("{p:?}"))
+        .unwrap_or_else(|| "Offline".to_string());
+    let lcu_summoner = lcu_probe.map(|(s, _)| s);
+    let account_state = resolve_active_account(lcu_summoner, saved_ref);
+
+    let active_puuid = match &account_state {
+        ActiveAccountState::VerifiedLcu { puuid, .. } => Some(puuid.clone()),
+        ActiveAccountState::LinkedRiotId { puuid, .. } => Some(puuid.clone()),
+        ActiveAccountState::Mismatch { saved, .. } => Some(saved.puuid.clone()),
+        ActiveAccountState::Unlinked => None,
+    };
+
+    let (profile, top_masteries, recent_matches, friends) = {
+        let conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let prof = match &active_puuid {
+            Some(p) => get_profile(&conn, p).map_err(|e| e.to_string())?,
+            None => None,
+        };
+        let mast = match &active_puuid {
+            Some(p) => list_top_masteries(&conn, p, 12).map_err(|e| e.to_string())?,
+            None => Vec::new(),
+        };
+        let matches = list_recent_matches(&conn, 30, 0).map_err(|e| e.to_string())?;
+        let fr = list_friends(&conn).map_err(|e| e.to_string())?;
+        (prof, mast, matches, fr)
+    };
+
+    let snapshot_meta = read_local_snapshot_meta(&state.data_dir.join("snapshot.db"))
+        .ok()
+        .flatten();
+
+    let has_riot_key = state
+        .secrets
+        .get_secret(KEY_RIOT_API)
+        .ok()
+        .flatten()
+        .is_some();
+    let has_gemini_key = state
+        .secrets
+        .get_secret(KEY_GEMINI_API)
+        .ok()
+        .flatten()
+        .is_some();
+
+    Ok(BootstrapPayload {
+        settings,
+        has_riot_key,
+        has_gemini_key,
+        snapshot_meta,
+        account_state,
+        profile,
+        top_masteries,
+        recent_matches,
+        friends,
+        gameflow_phase: phase,
+    })
+}
+
+#[tauri::command]
+fn save_api_keys(
+    state: State<'_, AppState>,
+    riot_key: Option<String>,
+    gemini_key: Option<String>,
+) -> Result<(), String> {
+    if let Some(rk) = riot_key {
+        state
+            .secrets
+            .set_secret(KEY_RIOT_API, &rk)
+            .map_err(|e| e.to_string())?;
+    }
+    if let Some(gk) = gemini_key {
+        state
+            .secrets
+            .set_secret(KEY_GEMINI_API, &gk)
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn update_settings(state: State<'_, AppState>, settings: AppSettings) -> Result<(), String> {
+    crate::riot_api::platform_to_routing(&settings.region).map_err(|e| e.to_string())?;
+    if !settings.snapshot_manifest_url.starts_with("https://") {
+        return Err("La URL de manifest.json debe usar https://".to_string());
+    }
+    let conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+    save_settings(&conn, &settings).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn link_account_by_riot_id(
+    state: State<'_, AppState>,
+    region: String,
+    riot_id: String,
+) -> Result<ActiveAccountState, String> {
+    let riot_key = state
+        .secrets
+        .get_secret(KEY_RIOT_API)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "Primero guarda tu Riot Personal API Key.".to_string())?;
+
+    let client = RiotApiClient::new(riot_key, state.external_http.clone())
+        .map_err(|e| e.to_string())?;
+    let account = client
+        .account_by_riot_id(&region, &riot_id)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "No se encontró ese Riot ID.".to_string())?;
+
+    let canonical_id = format!("{}#{}", account.game_name, account.tag_line);
+    {
+        let conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let mut settings = load_settings(&conn).map_err(|e| e.to_string())?;
+        settings.region = region.to_ascii_uppercase();
+        settings.saved_riot_id = Some(canonical_id.clone());
+        settings.saved_puuid = Some(account.puuid.clone());
+        settings.onboarding_done = true;
+        save_settings(&conn, &settings).map_err(|e| e.to_string())?;
+    }
+
+    let lcu = probe_lcu_summoner().await.map(|(s, _)| s);
+    Ok(resolve_active_account(
+        lcu,
+        Some(SavedAccountRef {
+            puuid: account.puuid,
+            riot_id: canonical_id,
+            region: region.to_ascii_uppercase(),
+        }),
+    ))
+}
+
+#[tauri::command]
+async fn accept_lcu_account(state: State<'_, AppState>, region: String) -> Result<ActiveAccountState, String> {
+    crate::riot_api::platform_to_routing(&region).map_err(|e| e.to_string())?;
+    let (live, _) = probe_lcu_summoner()
+        .await
+        .ok_or_else(|| "Abre el cliente de League of Legends primero.".to_string())?;
+    let canonical_id = live.riot_id();
+    {
+        let conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let mut settings = load_settings(&conn).map_err(|e| e.to_string())?;
+        settings.region = region.to_ascii_uppercase();
+        settings.saved_riot_id = Some(canonical_id);
+        settings.saved_puuid = Some(live.puuid.clone());
+        settings.onboarding_done = true;
+        save_settings(&conn, &settings).map_err(|e| e.to_string())?;
+    }
+    Ok(ActiveAccountState::VerifiedLcu {
+        puuid: live.puuid.clone(),
+        riot_id: live.riot_id(),
+        profile_icon_id: live.profile_icon_id,
+        summoner_level: live.summoner_level,
+    })
+}
+
+#[tauri::command]
+async fn sync_active_history(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    start: Option<usize>,
+    count: Option<usize>,
+) -> Result<SyncSummary, String> {
+    let riot_key = state
+        .secrets
+        .get_secret(KEY_RIOT_API)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "Configura tu Riot Personal API Key antes de sincronizar.".to_string())?;
+    let settings = {
+        let conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        load_settings(&conn).map_err(|e| e.to_string())?
+    };
+
+    let lcu = probe_lcu_summoner().await.map(|(s, _)| s);
+    let saved = match (&settings.saved_puuid, &settings.saved_riot_id) {
+        (Some(p), Some(r)) => Some(SavedAccountRef {
+            puuid: p.clone(),
+            riot_id: r.clone(),
+            region: settings.region.clone(),
+        }),
+        _ => None,
+    };
+    let (puuid, riot_id, source, icon_id, level) = match resolve_active_account(lcu, saved) {
+        ActiveAccountState::VerifiedLcu {
+            puuid,
+            riot_id,
+            profile_icon_id,
+            summoner_level,
+        } => (puuid, riot_id, "lcu".to_string(), profile_icon_id, summoner_level),
+        ActiveAccountState::LinkedRiotId { puuid, riot_id, .. } => {
+            (puuid, riot_id, "riot_id".to_string(), 0, 0)
+        }
+        ActiveAccountState::Mismatch { saved, .. } => {
+            (saved.puuid, saved.riot_id, "riot_id".to_string(), 0, 0)
+        }
+        ActiveAccountState::Unlinked => {
+            return Err("Vincula tu cuenta por Cliente LoL o Riot ID primero.".to_string());
+        }
+    };
+
+    let riot = RiotApiClient::new(riot_key, state.external_http.clone())
+        .map_err(|e| e.to_string())?;
+    let offset = start.unwrap_or(0);
+    let batch = count.unwrap_or(DEFAULT_INITIAL_MATCH_COUNT);
+    let tl_depth = if offset == 0 { DEFAULT_EAGER_TIMELINE_COUNT } else { 0 };
+
+    sync_profile_and_matches(
+        &state.db,
+        &riot,
+        &puuid,
+        &riot_id,
+        &settings.region,
+        &source,
+        icon_id,
+        level,
+        offset,
+        batch,
+        tl_depth,
+        |current, total, match_id| {
+            let _ = app.emit(
+                "sync-progress",
+                SyncProgressEvent {
+                    current,
+                    total,
+                    match_id: match_id.to_string(),
+                },
+            );
+        },
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn trigger_snapshot_sync(state: State<'_, AppState>) -> Result<SyncStatus, String> {
+    let manifest_url = {
+        let conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        load_settings(&conn)
+            .map_err(|e| e.to_string())?
+            .snapshot_manifest_url
+    };
+    let _guard = state.snapshot_lock.write().await;
+    Ok(sync_snapshot_if_newer(&manifest_url, &state.data_dir, &state.download_http).await)
+}
+
+#[tauri::command]
+async fn get_live_champ_select(
+    state: State<'_, AppState>,
+) -> Result<Option<SanitizedChampSelect>, String> {
+    let Some(info) = discover_lockfile(&default_lockfile_paths()) else {
+        return Ok(None);
+    };
+    let roster: HashSet<String> = {
+        let conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        list_friends(&conn)
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .map(|f| f.riot_id.to_ascii_lowercase())
+            .collect()
+    };
+    let client = LcuClient::new(info).map_err(|e| e.to_string())?;
+    client
+        .get_champ_select_session(&roster)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn import_lolcoach_runes(payload: RunePagePayload) -> Result<RuneImportOutcome, String> {
+    let info = discover_lockfile(&default_lockfile_paths())
+        .ok_or_else(|| "Abre el cliente de League of Legends para importar runas.".to_string())?;
+    let client = LcuClient::new(info).map_err(|e| e.to_string())?;
+    client.import_rune_page(&payload).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn save_friend(state: State<'_, AppState>, entry: FriendEntry) -> Result<Vec<FriendEntry>, String> {
+    let conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+    upsert_friend(&conn, &entry).map_err(|e| e.to_string())?;
+    list_friends(&conn).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn remove_friend(state: State<'_, AppState>, riot_id: String) -> Result<Vec<FriendEntry>, String> {
+    let conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+    delete_friend(&conn, &riot_id).map_err(|e| e.to_string())?;
+    list_friends(&conn).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn sync_friend_champion_pool(
+    state: State<'_, AppState>,
+    riot_id: String,
+    region: String,
+    preferred_roles: Vec<String>,
+) -> Result<FriendEntry, String> {
+    let riot_key = state
+        .secrets
+        .get_secret(KEY_RIOT_API)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "Configura tu Riot Personal API Key primero.".to_string())?;
+    let riot = RiotApiClient::new(riot_key, state.external_http.clone())
+        .map_err(|e| e.to_string())?;
+    sync_friend_pool(&state.db, &riot, &riot_id, &region, preferred_roles)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn list_matches_page(
+    state: State<'_, AppState>,
+    limit: usize,
+    offset: usize,
+) -> Result<Vec<StoredMatchSummary>, String> {
+    let safe_limit = limit.min(200);
+    let conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+    list_recent_matches(&conn, safe_limit, offset).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn get_draft_recommendations(
+    state: State<'_, AppState>,
+    target_role: String,
+    ally_picks: Vec<(i64, String)>,
+    enemy_picks: Vec<(i64, String)>,
+    banned_ids: Vec<i64>,
+) -> Result<Vec<DraftCandidate>, String> {
+    let snap_path = state.data_dir.join("snapshot.db");
+    let snap = Connection::open_with_flags(
+        &snap_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|_| "Descarga un snapshot primero desde Ajustes.".to_string())?;
+    let patch = read_local_snapshot_meta(&snap_path)
+        .ok()
+        .flatten()
+        .map(|m| m.patch)
+        .unwrap_or_else(|| "16.1".to_string());
+
+    let personal_mastery = {
+        let conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let settings = load_settings(&conn).map_err(|e| e.to_string())?;
+        match settings.saved_puuid {
+            Some(puuid) => list_top_masteries(&conn, &puuid, 50)
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .map(|m| (m.champ_id, (m.mastery_level, m.mastery_points, m.last_play_time)))
+                .collect(),
+            None => std::collections::HashMap::new(),
+        }
+    };
+
+    let input = DraftInput {
+        target_role,
+        patch,
+        ally_picks,
+        enemy_picks,
+        banned_ids,
+        personal_mastery,
+        personal_wr: std::collections::HashMap::new(),
+        weights: ScoringWeights::default(),
+        limit: 8,
+    };
+    Ok(recommend_draft(&snap, &input))
+}
+
+#[tauri::command]
+fn get_premade_team_plans(
+    state: State<'_, AppState>,
+    friends: Vec<PremadeSlot>,
+    fixed_allies: Vec<(i64, String)>,
+    enemies: Vec<(i64, String)>,
+    banned_ids: Vec<i64>,
+) -> Result<Vec<TeamDraftPlan>, String> {
+    let snap_path = state.data_dir.join("snapshot.db");
+    let snap = Connection::open_with_flags(
+        &snap_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|_| "Descarga un snapshot primero desde Ajustes.".to_string())?;
+    let patch = read_local_snapshot_meta(&snap_path)
+        .ok()
+        .flatten()
+        .map(|m| m.patch)
+        .unwrap_or_else(|| "16.1".to_string());
+    Ok(optimize_premade_picks(
+        &snap,
+        &patch,
+        &friends,
+        &fixed_allies,
+        &enemies,
+        &banned_ids,
+        3,
+    ))
+}
+
+#[tauri::command]
+fn get_dynamic_build(
+    state: State<'_, AppState>,
+    champ_id: i64,
+    role: String,
+    lane_enemy_id: Option<i64>,
+    enemy_team_ids: Vec<i64>,
+) -> Result<Option<DynamicBuildRecommendation>, String> {
+    let snap_path = state.data_dir.join("snapshot.db");
+    let snap = Connection::open_with_flags(
+        &snap_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|_| "Descarga un snapshot primero desde Ajustes.".to_string())?;
+    let patch = read_local_snapshot_meta(&snap_path)
+        .ok()
+        .flatten()
+        .map(|m| m.patch)
+        .unwrap_or_else(|| "16.1".to_string());
+    Ok(recommend_build(
+        &snap,
+        &patch,
+        champ_id,
+        &role,
+        lane_enemy_id,
+        &enemy_team_ids,
+        15,
+    ))
+}
+
+#[tauri::command]
+async fn ask_gemini_coach(
+    state: State<'_, AppState>,
+    mode: String,
+    compact_json: serde_json::Value,
+) -> Result<String, String> {
+    let api_key = state
+        .secrets
+        .get_secret(KEY_GEMINI_API)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "Configura tu Gemini API Key en Ajustes para usar explicaciones IA.".to_string())?;
+    let model = {
+        let conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        load_settings(&conn)
+            .map_err(|e| e.to_string())?
+            .gemini_model
+    };
+    generate_coaching_text(&state.external_http, &api_key, &model, &mode, &compact_json)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn analyze_cached_match(
+    state: State<'_, AppState>,
+    match_id: String,
+    benchmark_region_group: Option<String>,
+    benchmark_elo_tier: Option<String>,
+) -> Result<PostGameReport, String> {
+    let riot_key = state
+        .secrets
+        .get_secret(KEY_RIOT_API)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "Configura tu Riot Personal API Key primero.".to_string())?;
+    let (region, puuid) = {
+        let conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let s = load_settings(&conn).map_err(|e| e.to_string())?;
+        let p = s
+            .saved_puuid
+            .ok_or_else(|| "Vincula tu cuenta primero.".to_string())?;
+        (s.region, p)
+    };
+    let riot = RiotApiClient::new(riot_key, state.external_http.clone())
+        .map_err(|e| e.to_string())?;
+    let match_json = riot
+        .match_by_id(&region, &match_id)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "No se encontró la partida en Match-V5.".to_string())?;
+    let tl_json = riot
+        .match_timeline_by_id(&region, &match_id)
+        .await
+        .ok()
+        .flatten();
+    if let Some(ref tl) = tl_json {
+        let conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let _ = crate::user_db::insert_match_timeline(&conn, &match_id, &tl.to_string());
+    }
+
+    let snap_path = state.data_dir.join("snapshot.db");
+    let snap = Connection::open_with_flags(
+        &snap_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok();
+    let rgroup = benchmark_region_group.unwrap_or_else(|| region.clone());
+    let etier = benchmark_elo_tier.unwrap_or_else(|| "GOLD".to_string());
+
+    let report = analyze_match(
+        &match_json,
+        tl_json.as_ref(),
+        &puuid,
+        snap.as_ref(),
+        &rgroup,
+        &etier,
+    )
+    .ok_or_else(|| "No se pudo analizar la partida.".to_string())?;
+
+    {
+        let conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let metrics_json = serde_json::to_string(&report).map_err(|e| e.to_string())?;
+        let _ = conn.execute(
+            "INSERT INTO post_game_reports (match_id, puuid, deterministic_metrics_json, created_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(match_id, puuid) DO UPDATE SET
+                deterministic_metrics_json = excluded.deterministic_metrics_json,
+                created_at = excluded.created_at",
+            rusqlite::params![match_id, puuid, metrics_json, crate::user_db::now_iso()],
+        );
+    }
+    Ok(report)
+}
+
+pub fn run() {
+    tauri::Builder::default()
+        .setup(|app| {
+            let data_dir = app
+                .path()
+                .app_data_dir()
+                .expect("resolve app data dir");
+            let conn = open_user_db(&data_dir.join("user.db")).expect("open user.db");
+            let external_http = reqwest::Client::builder()
+                .https_only(true)
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(std::time::Duration::from_secs(20))
+                .build()
+                .expect("build external https client");
+            let download_http = reqwest::Client::builder()
+                .https_only(true)
+                .timeout(std::time::Duration::from_secs(45))
+                .build()
+                .expect("build snapshot download client");
+
+            app.manage(AppState {
+                db: Arc::new(Mutex::new(conn)),
+                snapshot_lock: Arc::new(RwLock::new(())),
+                data_dir,
+                secrets: Arc::new(OsKeyringStore),
+                external_http,
+                download_http,
+            });
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_bootstrap,
+            save_api_keys,
+            update_settings,
+            link_account_by_riot_id,
+            accept_lcu_account,
+            sync_active_history,
+            trigger_snapshot_sync,
+            get_live_champ_select,
+            import_lolcoach_runes,
+            save_friend,
+            remove_friend,
+            sync_friend_champion_pool,
+            list_matches_page,
+            get_draft_recommendations,
+            get_premade_team_plans,
+            get_dynamic_build,
+            ask_gemini_coach,
+            analyze_cached_match,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error running LoL AI Coach desktop app");
+}

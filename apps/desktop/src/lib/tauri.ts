@@ -1,0 +1,176 @@
+import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import type {
+  ActiveAccountState,
+  AppSettings,
+  BootstrapPayload,
+  FriendEntry,
+  SanitizedChampSelect,
+  StoredMatchSummary,
+  SyncProgressEvent,
+  SyncSummary,
+} from "./types";
+
+export const getBootstrap = () => invoke<BootstrapPayload>("get_bootstrap");
+
+export const saveApiKeys = (riotKey?: string, geminiKey?: string) =>
+  invoke<void>("save_api_keys", {
+    riotKey: riotKey ?? null,
+    geminiKey: geminiKey ?? null,
+  });
+
+export const updateSettings = (settings: AppSettings) =>
+  invoke<void>("update_settings", { settings });
+
+export const linkAccountByRiotId = (region: string, riotId: string) =>
+  invoke<ActiveAccountState>("link_account_by_riot_id", { region, riotId });
+
+export const acceptLcuAccount = (region: string) =>
+  invoke<ActiveAccountState>("accept_lcu_account", { region });
+
+export const syncActiveHistory = (start = 0, count = 30) =>
+  invoke<SyncSummary>("sync_active_history", { start, count });
+
+export const triggerSnapshotSync = () =>
+  invoke<{ status: string; meta?: { patch: string; snapshot_version: string }; reason?: string }>(
+    "trigger_snapshot_sync"
+  );
+
+export const getLiveChampSelect = () =>
+  invoke<SanitizedChampSelect | null>("get_live_champ_select");
+
+export const saveFriend = (entry: FriendEntry) =>
+  invoke<FriendEntry[]>("save_friend", { entry });
+
+export const removeFriend = (riotId: string) =>
+  invoke<FriendEntry[]>("remove_friend", { riotId });
+
+export const syncFriendChampionPool = (
+  riotId: string,
+  region: string,
+  preferredRoles: string[]
+) =>
+  invoke<FriendEntry>("sync_friend_champion_pool", {
+    riotId,
+    region,
+    preferredRoles,
+  });
+
+export const listMatchesPage = (limit: number, offset: number) =>
+  invoke<StoredMatchSummary[]>("list_matches_page", { limit, offset });
+
+export const onSyncProgress = (
+  handler: (payload: SyncProgressEvent) => void
+): Promise<UnlistenFn> =>
+  listen<SyncProgressEvent>("sync-progress", (ev) => handler(ev.payload));
+
+export interface DraftCandidate {
+  champ_id: number;
+  name: string;
+  role: string;
+  damage_hint: string;
+  total_score: number;
+  counter_score: number;
+  synergy_score: number;
+  meta_score: number;
+  personal_score: number;
+  comp_balance_score: number;
+  confidence: string;
+  sources: string[];
+  games_sample: number;
+}
+
+export interface DynamicBuildRecommendation {
+  champ_id: number;
+  role: string;
+  enemy_champ_id: number;
+  source_scope: string;
+  games: number;
+  winrate: number;
+  rune_pages_json: string;
+  spells_json: string;
+  core_items_json: string;
+  situational_items_json: string;
+  situational_notes: string[];
+}
+
+export interface PostGameReport {
+  match_id: string;
+  champ_id: number;
+  role: string;
+  win: boolean;
+  has_timeline: boolean;
+  cs10: number | null;
+  cs_per_min: number;
+  gd10: number | null;
+  gd14: number | null;
+  deaths_pre10: number;
+  gank_deaths_pre10: number;
+  high_cost_deaths: number;
+  obj_participations: number;
+  kp: number;
+  vision_per_min: number;
+  dmg_share: number;
+  control_wards: number;
+  comparisons: Array<{
+    metric: string;
+    player_value: number;
+    p25: number;
+    p50: number;
+    p75: number;
+    delta_vs_p50: number;
+    benchmark_scope: string;
+  }>;
+  strengths: string[];
+  leaks: string[];
+  events: Array<{ phase: string; minute: string; description: string }>;
+}
+
+export const getDraftRecommendations = (
+  targetRole: string,
+  allyPicks: Array<[number, string]>,
+  enemyPicks: Array<[number, string]>,
+  bannedIds: number[]
+) =>
+  invoke<DraftCandidate[]>("get_draft_recommendations", {
+    targetRole,
+    allyPicks,
+    enemyPicks,
+    bannedIds,
+  });
+
+export const getDynamicBuild = (
+  champId: number,
+  role: string,
+  laneEnemyId: number | null,
+  enemyTeamIds: number[]
+) =>
+  invoke<DynamicBuildRecommendation | null>("get_dynamic_build", {
+    champId,
+    role,
+    laneEnemyId,
+    enemyTeamIds,
+  });
+
+export const askGeminiCoach = (mode: "draft" | "postgame", compactJson: unknown) =>
+  invoke<string>("ask_gemini_coach", { mode, compactJson });
+
+export const analyzeCachedMatch = (
+  matchId: string,
+  benchmarkRegionGroup?: string,
+  benchmarkEloTier?: string
+) =>
+  invoke<PostGameReport>("analyze_cached_match", {
+    matchId,
+    benchmarkRegionGroup: benchmarkRegionGroup ?? null,
+    benchmarkEloTier: benchmarkEloTier ?? null,
+  });
+
+export const importLolCoachRunes = (payload: {
+  primary_style_id: number;
+  sub_style_id: number;
+  selected_perk_ids: number[];
+}) =>
+  invoke<{ action: string; page_name: string; page_id: number }>("import_lolcoach_runes", {
+    payload,
+  });

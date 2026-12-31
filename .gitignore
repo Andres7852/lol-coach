@@ -18,6 +18,12 @@ cache/
 *.db-shm
 *.zst
 
+# Node / Tauri / Rust build artifacts
+node_modules/
+target/
+apps/desktop/dist/
+apps/desktop/src-tauri/gen/
+
 # Superpowers SDD workspace
 .superpowers/
 
