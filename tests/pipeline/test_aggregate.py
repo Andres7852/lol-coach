@@ -136,6 +136,42 @@ def test_recommended_builds_groups_rune_pages_and_items_by_frequency():
     assert build["games"] == 2
     core_items = json.loads(build["core_items_json"])
     assert core_items[0]["items"] == [6655, 3020]
+    assert core_items[0]["games"] == 2
+    assert core_items[0]["wins"] == 2
+    rune_pages = json.loads(build["rune_pages_json"])
+    assert rune_pages[0]["wins"] == 2
+
+
+def test_recommended_builds_tracks_mixed_wins_and_tiebreaks_by_wins():
+    r1 = _record("KR_1", "KR", "MASTER+")
+    r2 = _record("KR_2", "KR", "MASTER+")
+    r3 = _record("KR_3", "KR", "MASTER+")
+    r4 = _record("KR_4", "KR", "MASTER+")
+
+    for rec, items, win in (
+        (r1, [6655, 3020], False),
+        (r2, [6655, 3020], False),
+        (r3, [4645, 3020], True),
+        (r4, [4645, 3020], False),
+    ):
+        ahri = next(p for p in rec["participants"] if p["champ_id"] == 103)
+        ahri["purchase_order"] = items
+        ahri["final_items"] = items
+        ahri["win"] = win
+
+    tables = aggregate_soloq_records([r1, r2, r3, r4])
+    build = next(
+        r
+        for r in tables["recommended_builds"]
+        if r["region_group"] == "GLOBAL_HIGH" and r["champ_id"] == 103 and r["enemy_champ_id"] == 0
+    )
+    cores = json.loads(build["core_items_json"])
+    # Both have 2 games; [4645, 3020] has 1 win vs 0 so it ranks first.
+    assert cores[0]["items"] == [4645, 3020]
+    assert cores[0]["games"] == 2
+    assert cores[0]["wins"] == 1
+    assert cores[1]["items"] == [6655, 3020]
+    assert cores[1]["wins"] == 0
 
 
 def test_situational_items_uses_purchase_order_not_inventory_slots():

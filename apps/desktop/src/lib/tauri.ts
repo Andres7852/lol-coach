@@ -88,6 +88,7 @@ export interface RunePageOption {
   secondary_perks: number[];
   stat_perks: number[];
   games: number;
+  wins?: number | null;
 }
 
 export interface AlternateItemHint {
@@ -98,9 +99,12 @@ export interface AlternateItemHint {
 export interface BuildOption {
   option_index: number;
   label: string;
+  archetype: string;
   source_scope: string;
   games: number;
   winrate: number;
+  wpa_delta: number;
+  rune_note: string | null;
   runes: RunePageOption | null;
   spells: number[];
   starting_items: number[];
@@ -108,6 +112,7 @@ export interface BuildOption {
   alternate_items: AlternateItemHint[];
   potions_optionals: number[];
   situational_items: number[];
+  skill_order: string | null;
 }
 
 export interface DynamicBuildRecommendation {

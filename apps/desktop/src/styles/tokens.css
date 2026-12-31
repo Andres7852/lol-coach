@@ -1051,6 +1051,27 @@ select:focus-visible {
   background: oklch(16% 0.02 248);
 }
 
+.keystone-icon {
+  width: 38px;
+  height: 38px;
+  border-color: var(--accent);
+  box-shadow: 0 0 12px oklch(79% 0.145 78 / 0.35);
+}
+
+.rune-tree-box {
+  padding: 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: oklch(11% 0.015 248 / 0.85);
+}
+
+.rune-divider {
+  width: 1px;
+  height: 22px;
+  background: var(--border-strong);
+  margin: 0 2px;
+}
+
 .asset-chip {
   font-size: 10px;
   padding: 2px 6px;

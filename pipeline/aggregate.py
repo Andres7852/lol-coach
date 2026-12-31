@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from collections import Counter, defaultdict
+from collections import defaultdict
 from itertools import combinations
 from typing import Any
 
@@ -54,12 +54,22 @@ def _avg(values: list[float]) -> float | None:
     return round(sum(values) / len(values), 2)
 
 
-def _top_counter_json(counter: Counter[str], *, limit: int = 3) -> str:
+def _top_variants_json(variants: dict[str, list[int]], *, limit: int = 3) -> str:
+    ranked = sorted(variants.items(), key=lambda kv: (-kv[1][0], -kv[1][1]))[:limit]
     rows = []
-    for key, count in counter.most_common(limit):
+    for key, (games, wins) in ranked:
         parsed = json.loads(key)
-        rows.append({**parsed, "games": count})
+        rows.append({**parsed, "games": games, "wins": wins})
     return json.dumps(rows, ensure_ascii=False)
+
+
+def _record_variant(variants: dict[str, list[int]], sig: str, win: int) -> None:
+    entry = variants.get(sig)
+    if entry is None:
+        variants[sig] = [1, win]
+    else:
+        entry[0] += 1
+        entry[1] += win
 
 
 def aggregate_soloq_records(records: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
@@ -77,10 +87,10 @@ def aggregate_soloq_records(records: list[dict[str, Any]]) -> dict[str, list[dic
         lambda: {
             "games": 0,
             "wins": 0,
-            "runes": Counter(),
-            "spells": Counter(),
-            "core": Counter(),
-            "situational": Counter(),
+            "runes": {},
+            "spells": {},
+            "core": {},
+            "situational": {},
         }
     )
     benchmarks: dict[tuple[str, str, str, str, int, str], list[float]] = defaultdict(list)
@@ -155,12 +165,12 @@ def aggregate_soloq_records(records: list[dict[str, Any]]) -> dict[str, list[dic
                 b_entry = builds[bkey]
                 b_entry["games"] += 1
                 b_entry["wins"] += win
-                b_entry["runes"][rune_sig] += 1
-                b_entry["spells"][spell_sig] += 1
+                _record_variant(b_entry["runes"], rune_sig, win)
+                _record_variant(b_entry["spells"], spell_sig, win)
                 if core_source:
-                    b_entry["core"][core_sig] += 1
+                    _record_variant(b_entry["core"], core_sig, win)
                 if sit_sig:
-                    b_entry["situational"][sit_sig] += 1
+                    _record_variant(b_entry["situational"], sit_sig, win)
 
         for team_parts in by_team.values():
             for pa, pb in combinations(team_parts, 2):
@@ -220,10 +230,10 @@ def aggregate_soloq_records(records: list[dict[str, Any]]) -> dict[str, list[dic
                 "champ_id": k[2],
                 "role": k[3],
                 "enemy_champ_id": k[4],
-                "rune_pages_json": _top_counter_json(v["runes"]),
-                "spells_json": _top_counter_json(v["spells"]),
-                "core_items_json": _top_counter_json(v["core"]),
-                "situational_items_json": _top_counter_json(v["situational"], limit=4),
+                "rune_pages_json": _top_variants_json(v["runes"], limit=5),
+                "spells_json": _top_variants_json(v["spells"], limit=3),
+                "core_items_json": _top_variants_json(v["core"], limit=5),
+                "situational_items_json": _top_variants_json(v["situational"], limit=5),
                 "games": v["games"],
                 "wins": v["wins"],
             }

@@ -18,6 +18,7 @@ import {
   type TeamDraftPlan,
 } from "../lib/tauri";
 import { formatRole } from "../lib/format";
+import { describeStatShard, RUNE_TREE_NAMES } from "../lib/runes";
 import { resolveChampion, type ChampionIndex } from "../lib/champions";
 import { ChampionAvatar } from "../components/ChampionAvatar";
 
@@ -204,28 +205,30 @@ export function DraftView({
     }
   }
 
-  async function handleImportOption(opt: BuildOption) {
+  async function handleImportOption(opt: BuildOption, scope: "all" | "runes" | "items" = "all") {
     if (!selectedBuild) return;
     setImportingOpt(opt.option_index);
     setError(null);
     setStatus(null);
     try {
       const champName = resolveChamp(selectedBuild.champ_id)?.name ?? `Champ #${selectedBuild.champ_id}`;
-      const runesPayload = opt.runes
-        ? {
-            primary_style_id: opt.runes.primary_style,
-            sub_style_id: opt.runes.secondary_style,
-            selected_perk_ids: [
-              ...opt.runes.primary_perks,
-              ...opt.runes.secondary_perks,
-              ...opt.runes.stat_perks,
-            ],
-          }
-        : null;
+      const runesPayload =
+        (scope === "all" || scope === "runes") && opt.runes
+          ? {
+              primary_style_id: opt.runes.primary_style,
+              sub_style_id: opt.runes.secondary_style,
+              selected_perk_ids: [
+                ...opt.runes.primary_perks,
+                ...opt.runes.secondary_perks,
+                ...opt.runes.stat_perks,
+              ],
+            }
+          : null;
       const spellsPayload: [number, number] | null =
-        opt.spells.length >= 2 ? [opt.spells[0], opt.spells[1]] : null;
+        scope === "all" && opt.spells.length >= 2 ? [opt.spells[0], opt.spells[1]] : null;
       const itemSetPayload =
-        opt.core_items.length > 0 || opt.alternate_items.length > 0
+        (scope === "all" || scope === "items") &&
+        (opt.core_items.length > 0 || opt.alternate_items.length > 0)
           ? {
               champ_id: selectedBuild.champ_id,
               title: `LoL AI Coach · ${champName} (${opt.label})`,
@@ -631,16 +634,35 @@ export function DraftView({
           <div className="build-options-grid">
             {selectedBuild.options.map((opt) => (
               <article key={opt.option_index} className="build-option-card">
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline" }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 8 }}>
                   <div>
                     <span className="mono subtle" style={{ fontSize: 11 }}>
-                      OPCIÓN #{opt.option_index}
+                      OPCIÓN #{opt.option_index} · {opt.games}p
                     </span>
                     <h4 style={{ marginTop: 2 }}>{opt.label}</h4>
                   </div>
-                  <span className="mono" style={{ color: "var(--live)", fontWeight: 600 }}>
-                    {opt.winrate}% WR
-                  </span>
+                  <div style={{ textAlign: "right" }}>
+                    <span className="mono" style={{ color: "var(--live)", fontWeight: 700, display: "block" }}>
+                      {opt.winrate}% WR
+                    </span>
+                    <span
+                      className="mono"
+                      style={{
+                        fontSize: 11,
+                        color:
+                          opt.wpa_delta > 0
+                            ? "var(--accent)"
+                            : opt.wpa_delta < 0
+                              ? "var(--danger)"
+                              : "var(--fg-muted)",
+                      }}
+                      title="Win Probability Added (Empirical-Bayes del build principal vs baseline del campeón)"
+                    >
+                      {opt.wpa_delta === 0
+                        ? "WPA base"
+                        : `WPA ${opt.wpa_delta > 0 ? `+${opt.wpa_delta}` : opt.wpa_delta}%`}
+                    </span>
+                  </div>
                 </div>
 
                 {/* Summoner spells */}
@@ -682,27 +704,77 @@ export function DraftView({
                   </div>
                 )}
 
-                {/* Runes */}
+                {/* Full iTero-style Rune Trees + Stat Shards */}
                 {opt.runes && (
                   <div className="asset-row">
-                    <span className="asset-label">Runas</span>
-                    <div className="asset-icons">
-                      {[...opt.runes.primary_perks, ...opt.runes.secondary_perks].map((rid) => {
-                        const rn = loadoutAssets?.runes[rid];
-                        return rn ? (
-                          <img
-                            key={rid}
-                            className="asset-icon rune-icon"
-                            src={rn.icon_url}
-                            alt={rn.name}
-                            title={rn.name}
-                          />
-                        ) : (
-                          <span key={rid} className="asset-chip mono">
-                            {rid}
-                          </span>
-                        );
-                      })}
+                    <span className="asset-label" style={{ display: "flex", justifyContent: "space-between", gap: 6 }}>
+                      <span>
+                        {RUNE_TREE_NAMES[opt.runes.primary_style] ?? "Primaria"} +{" "}
+                        {RUNE_TREE_NAMES[opt.runes.secondary_style] ?? "Secundaria"}
+                      </span>
+                      {opt.runes.wins != null && opt.runes.games > 0 && (
+                        <span className="mono subtle" style={{ fontSize: 10 }}>
+                          {Math.round((opt.runes.wins / opt.runes.games) * 100)}% WR · {opt.runes.games}p
+                        </span>
+                      )}
+                    </span>
+                    <div className="rune-tree-box">
+                      <div className="asset-icons">
+                        {opt.runes.primary_perks.map((rid, pidx) => {
+                          const rn = loadoutAssets?.runes[rid];
+                          return rn ? (
+                            <img
+                              key={`p-${rid}`}
+                              className={`asset-icon rune-icon ${pidx === 0 ? "keystone-icon" : ""}`}
+                              src={rn.icon_url}
+                              alt={rn.name}
+                              title={rn.name}
+                            />
+                          ) : (
+                            <span key={`p-${rid}`} className="asset-chip mono">
+                              {rid}
+                            </span>
+                          );
+                        })}
+                        <span className="rune-divider" />
+                        {opt.runes.secondary_perks.map((rid) => {
+                          const rn = loadoutAssets?.runes[rid];
+                          return rn ? (
+                            <img
+                              key={`s-${rid}`}
+                              className="asset-icon rune-icon"
+                              src={rn.icon_url}
+                              alt={rn.name}
+                              title={rn.name}
+                            />
+                          ) : (
+                            <span key={`s-${rid}`} className="asset-chip mono">
+                              {rid}
+                            </span>
+                          );
+                        })}
+                      </div>
+                      {opt.runes.stat_perks.length > 0 && (
+                        <div style={{ display: "flex", gap: 4, flexWrap: "wrap", marginTop: 5 }}>
+                          {opt.runes.stat_perks.map((sid, idx) => {
+                            const sh = describeStatShard(sid);
+                            return (
+                              <span
+                                key={`sh-${idx}-${sid}`}
+                                className="asset-chip mono"
+                                title={sh.label}
+                              >
+                                {sh.short}
+                              </span>
+                            );
+                          })}
+                        </div>
+                      )}
+                      {opt.rune_note && (
+                        <div style={{ fontSize: 11, color: "var(--accent)", marginTop: 5 }}>
+                          {opt.rune_note}
+                        </div>
+                      )}
                     </div>
                   </div>
                 )}
@@ -803,18 +875,41 @@ export function DraftView({
                   </div>
                 )}
 
-                <button
-                  type="button"
-                  className={`btn ${opt.option_index === 1 ? "btn-primary btn-glow" : ""}`}
-                  style={{ width: "100%", marginTop: "auto" }}
-                  disabled={importingOpt === opt.option_index}
-                  onClick={() => void handleImportOption(opt)}
-                >
-                  <Download size={14} />
-                  {importingOpt === opt.option_index
-                    ? "Importando..."
-                    : "Importar Runas + Ítems + Hechizos"}
-                </button>
+                <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: "auto" }}>
+                  <button
+                    type="button"
+                    className={`btn ${opt.option_index === 1 ? "btn-primary btn-glow" : ""}`}
+                    style={{ width: "100%" }}
+                    disabled={importingOpt === opt.option_index}
+                    onClick={() => void handleImportOption(opt, "all")}
+                  >
+                    <Download size={14} />
+                    {importingOpt === opt.option_index ? "Importando..." : "Importar Todo"}
+                  </button>
+                  <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}>
+                    <button
+                      type="button"
+                      className="btn"
+                      style={{ padding: "5px 8px", fontSize: 11 }}
+                      disabled={importingOpt === opt.option_index || !opt.runes}
+                      onClick={() => void handleImportOption(opt, "runes")}
+                    >
+                      Solo Runas
+                    </button>
+                    <button
+                      type="button"
+                      className="btn"
+                      style={{ padding: "5px 8px", fontSize: 11 }}
+                      disabled={
+                        importingOpt === opt.option_index ||
+                        (opt.core_items.length === 0 && opt.alternate_items.length === 0)
+                      }
+                      onClick={() => void handleImportOption(opt, "items")}
+                    >
+                      Solo Ítems
+                    </button>
+                  </div>
+                </div>
               </article>
             ))}
           </div>
