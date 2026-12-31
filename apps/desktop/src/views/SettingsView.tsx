@@ -36,7 +36,7 @@ export function SettingsView({
         ...settings,
         region,
         snapshot_manifest_url: manifestUrl.trim(),
-        gemini_model: geminiModel.trim() || "gemini-2.5-flash",
+        gemini_model: geminiModel.trim() || "gemini-3.5-flash",
       });
       const trimmedRiot = riotKey.trim();
       const trimmedGemini = geminiKey.trim();

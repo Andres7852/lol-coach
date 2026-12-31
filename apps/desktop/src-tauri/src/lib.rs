@@ -678,9 +678,18 @@ async fn ask_gemini_coach(
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "Configura tu Gemini API Key en Ajustes para usar explicaciones IA.".to_string())?;
 
-    let text = generate_coaching_text(&state.external_http, &api_key, &model, &mode, &compact_json)
+    let (text, used_model) = generate_coaching_text(&state.external_http, &api_key, &model, &mode, &compact_json)
         .await
         .map_err(|e| e.to_string())?;
+
+    if used_model != model {
+        if let Ok(conn) = state.db.lock() {
+            if let Ok(mut s) = load_settings(&conn) {
+                s.gemini_model = used_model;
+                let _ = save_settings(&conn, &s);
+            }
+        }
+    }
 
     if mode == "postgame" {
         if let (Some(mid), Some(p)) = (match_id, puuid) {

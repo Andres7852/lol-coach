@@ -52,7 +52,26 @@ export function DraftView({ gameflowPhase, championIndex }: DraftViewProps) {
         .filter((s) => s.champion_id > 0)
         .map((s) => [s.champion_id, s.assigned_position]);
       const bans = [...(data?.ally_bans ?? []), ...(data?.enemy_bans ?? [])];
-      const recs = await getDraftRecommendations(effectiveRole, allies, enemies, bans);
+      let recs: DraftCandidate[];
+      try {
+        recs = await getDraftRecommendations(effectiveRole, allies, enemies, bans);
+      } catch (firstErr) {
+        if (String(firstErr).includes("snapshot")) {
+          setStatus("No había snapshot local; buscando última versión en GitHub...");
+          const syncRes = await (await import("../lib/tauri")).triggerSnapshotSync();
+          if (syncRes.status === "Updated" || syncRes.status === "UpToDate") {
+            setStatus(`Snapshot listo (${syncRes.meta?.patch ?? "ok"}). Calculando draft...`);
+            recs = await getDraftRecommendations(effectiveRole, allies, enemies, bans);
+          } else {
+            setStatus(null);
+            throw new Error(
+              "Aún no hay snapshot publicado o no se pudo descargar. Revisa Ajustes → Actualizar snapshot en unos minutos (el workflow diario de GitHub lo publica en 'snapshot-latest')."
+            );
+          }
+        } else {
+          throw firstErr;
+        }
+      }
       setCandidates(recs);
 
       const premades = (data?.my_team ?? []).filter(

@@ -22,6 +22,7 @@ pro_leagues:
   - "LCS"
 
 pro_lookback_days: 30
-max_matches_per_region_run: 150
+# 40 matches per job keeps daily runs ~5-6 min while accumulating hundreds of matches per patch in cache.
+max_matches_per_region_run: 40
 min_game_duration_sec: 300
 rolling_patches_to_keep: 2
