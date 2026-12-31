@@ -65,7 +65,7 @@ export function HomeView({
     setAnalyzingId(report.match_id);
     setReportError(null);
     try {
-      const text = await askGeminiCoach("postgame", report);
+      const text = await askGeminiCoach("postgame", report, report.match_id);
       setAiCoaching(text);
     } catch (err) {
       setReportError(String(err));

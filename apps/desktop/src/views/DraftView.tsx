@@ -6,9 +6,11 @@ import {
   getDraftRecommendations,
   getDynamicBuild,
   getLiveChampSelect,
+  getPremadeTeamPlans,
   importLolCoachRunes,
   type DraftCandidate,
   type DynamicBuildRecommendation,
+  type TeamDraftPlan,
 } from "../lib/tauri";
 
 interface DraftViewProps {
@@ -21,6 +23,7 @@ export function DraftView({ gameflowPhase }: DraftViewProps) {
   const [session, setSession] = useState<SanitizedChampSelect | null>(null);
   const [role, setRole] = useState("MIDDLE");
   const [candidates, setCandidates] = useState<DraftCandidate[]>([]);
+  const [teamPlans, setTeamPlans] = useState<TeamDraftPlan[]>([]);
   const [selectedBuild, setSelectedBuild] = useState<DynamicBuildRecommendation | null>(null);
   const [aiNote, setAiNote] = useState<string | null>(null);
   const [status, setStatus] = useState<string | null>(null);
@@ -45,6 +48,25 @@ export function DraftView({ gameflowPhase }: DraftViewProps) {
       const bans = [...(data?.ally_bans ?? []), ...(data?.enemy_bans ?? [])];
       const recs = await getDraftRecommendations(effectiveRole, allies, enemies, bans);
       setCandidates(recs);
+
+      const premades = (data?.my_team ?? []).filter(
+        (s) => s.premade_riot_id || s.is_local_player
+      );
+      if (premades.length >= 2 && data) {
+        const plans = await getPremadeTeamPlans(
+          premades.map((s) => ({
+            riot_id: s.is_local_player ? "Tú" : s.premade_riot_id ?? s.label,
+            role: s.assigned_position || effectiveRole,
+            mastery: {},
+          })),
+          allies,
+          enemies,
+          bans
+        );
+        setTeamPlans(plans);
+      } else {
+        setTeamPlans([]);
+      }
     } catch (err) {
       setError(String(err));
     } finally {
@@ -219,6 +241,42 @@ export function DraftView({ gameflowPhase }: DraftViewProps) {
               ))}
             </tbody>
           </table>
+        </section>
+      )}
+
+      {teamPlans.length > 0 && (
+        <section className="panel">
+          <div className="panel-header">
+            <h3>Planes Flex / Clash para tu premade</h3>
+            <span className="subtle mono" style={{ fontSize: 12 }}>
+              Top {teamPlans.length} combinaciones sin repetir campeones
+            </span>
+          </div>
+          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+            {teamPlans.map((plan, idx) => (
+              <div
+                key={idx}
+                style={{
+                  display: "flex",
+                  justifyContent: "space-between",
+                  alignItems: "center",
+                  padding: "8px 12px",
+                  borderRadius: "var(--radius-sm)",
+                  background: "var(--bg)",
+                  border: "1px solid var(--border)",
+                }}
+              >
+                <span className="mono" style={{ fontSize: 12 }}>
+                  {plan.assignments
+                    .map((a) => `${a.riot_id} (${a.role}): ${a.champ_name}`)
+                    .join("  ·  ")}
+                </span>
+                <strong className="mono" style={{ color: "var(--accent)" }}>
+                  {plan.total_score}
+                </strong>
+              </div>
+            ))}
+          </div>
         </section>
       )}
 

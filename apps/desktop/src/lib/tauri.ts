@@ -152,8 +152,16 @@ export const getDynamicBuild = (
     enemyTeamIds,
   });
 
-export const askGeminiCoach = (mode: "draft" | "postgame", compactJson: unknown) =>
-  invoke<string>("ask_gemini_coach", { mode, compactJson });
+export const askGeminiCoach = (
+  mode: "draft" | "postgame",
+  compactJson: unknown,
+  matchId?: string
+) =>
+  invoke<string>("ask_gemini_coach", {
+    mode,
+    compactJson,
+    matchId: matchId ?? null,
+  });
 
 export const analyzeCachedMatch = (
   matchId: string,
@@ -164,6 +172,34 @@ export const analyzeCachedMatch = (
     matchId,
     benchmarkRegionGroup: benchmarkRegionGroup ?? null,
     benchmarkEloTier: benchmarkEloTier ?? null,
+  });
+
+export interface TeamDraftPlan {
+  total_score: number;
+  assignments: Array<{
+    riot_id: string;
+    role: string;
+    champ_id: number;
+    champ_name: string;
+    score: number;
+  }>;
+}
+
+export const getPremadeTeamPlans = (
+  friends: Array<{
+    riot_id: string;
+    role: string;
+    mastery: Record<number, [number, number, number]>;
+  }>,
+  fixedAllies: Array<[number, string]>,
+  enemies: Array<[number, string]>,
+  bannedIds: number[]
+) =>
+  invoke<TeamDraftPlan[]>("get_premade_team_plans", {
+    friends,
+    fixedAllies,
+    enemies,
+    bannedIds,
   });
 
 export const importLolCoachRunes = (payload: {

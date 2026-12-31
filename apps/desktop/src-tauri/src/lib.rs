@@ -417,13 +417,14 @@ fn list_matches_page(
 }
 
 #[tauri::command]
-fn get_draft_recommendations(
+async fn get_draft_recommendations(
     state: State<'_, AppState>,
     target_role: String,
     ally_picks: Vec<(i64, String)>,
     enemy_picks: Vec<(i64, String)>,
     banned_ids: Vec<i64>,
 ) -> Result<Vec<DraftCandidate>, String> {
+    let _snap_guard = state.snapshot_lock.read().await;
     let snap_path = state.data_dir.join("snapshot.db");
     let snap = Connection::open_with_flags(
         &snap_path,
@@ -464,13 +465,14 @@ fn get_draft_recommendations(
 }
 
 #[tauri::command]
-fn get_premade_team_plans(
+async fn get_premade_team_plans(
     state: State<'_, AppState>,
     friends: Vec<PremadeSlot>,
     fixed_allies: Vec<(i64, String)>,
     enemies: Vec<(i64, String)>,
     banned_ids: Vec<i64>,
 ) -> Result<Vec<TeamDraftPlan>, String> {
+    let _snap_guard = state.snapshot_lock.read().await;
     let snap_path = state.data_dir.join("snapshot.db");
     let snap = Connection::open_with_flags(
         &snap_path,
@@ -494,13 +496,14 @@ fn get_premade_team_plans(
 }
 
 #[tauri::command]
-fn get_dynamic_build(
+async fn get_dynamic_build(
     state: State<'_, AppState>,
     champ_id: i64,
     role: String,
     lane_enemy_id: Option<i64>,
     enemy_team_ids: Vec<i64>,
 ) -> Result<Option<DynamicBuildRecommendation>, String> {
+    let _snap_guard = state.snapshot_lock.read().await;
     let snap_path = state.data_dir.join("snapshot.db");
     let snap = Connection::open_with_flags(
         &snap_path,
@@ -528,21 +531,56 @@ async fn ask_gemini_coach(
     state: State<'_, AppState>,
     mode: String,
     compact_json: serde_json::Value,
+    match_id: Option<String>,
 ) -> Result<String, String> {
+    let (model, puuid, cached_md) = {
+        let conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let s = load_settings(&conn).map_err(|e| e.to_string())?;
+        let cached = if mode == "postgame" {
+            if let (Some(mid), Some(p)) = (&match_id, &s.saved_puuid) {
+                conn.query_row(
+                    "SELECT llm_coaching_md FROM post_game_reports WHERE match_id = ?1 AND puuid = ?2",
+                    rusqlite::params![mid, p],
+                    |r| r.get::<_, Option<String>>(0),
+                )
+                .ok()
+                .flatten()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        (s.gemini_model, s.saved_puuid, cached)
+    };
+
+    if let Some(md) = cached_md {
+        if !md.trim().is_empty() {
+            return Ok(md);
+        }
+    }
+
     let api_key = state
         .secrets
         .get_secret(KEY_GEMINI_API)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "Configura tu Gemini API Key en Ajustes para usar explicaciones IA.".to_string())?;
-    let model = {
-        let conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
-        load_settings(&conn)
-            .map_err(|e| e.to_string())?
-            .gemini_model
-    };
-    generate_coaching_text(&state.external_http, &api_key, &model, &mode, &compact_json)
+
+    let text = generate_coaching_text(&state.external_http, &api_key, &model, &mode, &compact_json)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+
+    if mode == "postgame" {
+        if let (Some(mid), Some(p)) = (match_id, puuid) {
+            let conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+            conn.execute(
+                "UPDATE post_game_reports SET llm_coaching_md = ?1 WHERE match_id = ?2 AND puuid = ?3",
+                rusqlite::params![text, mid, p],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(text)
 }
 
 #[tauri::command]
@@ -557,13 +595,20 @@ async fn analyze_cached_match(
         .get_secret(KEY_RIOT_API)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "Configura tu Riot Personal API Key primero.".to_string())?;
-    let (region, puuid) = {
+    let (region, puuid, cached_tl_raw) = {
         let conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
         let s = load_settings(&conn).map_err(|e| e.to_string())?;
         let p = s
             .saved_puuid
             .ok_or_else(|| "Vincula tu cuenta primero.".to_string())?;
-        (s.region, p)
+        let tl_raw: Option<String> = conn
+            .query_row(
+                "SELECT timeline_json FROM match_timelines WHERE match_id = ?1",
+                [&match_id],
+                |r| r.get(0),
+            )
+            .ok();
+        (s.region, p, tl_raw)
     };
     let riot = RiotApiClient::new(riot_key, state.external_http.clone())
         .map_err(|e| e.to_string())?;
@@ -572,16 +617,25 @@ async fn analyze_cached_match(
         .await
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "No se encontró la partida en Match-V5.".to_string())?;
-    let tl_json = riot
-        .match_timeline_by_id(&region, &match_id)
-        .await
-        .ok()
-        .flatten();
-    if let Some(ref tl) = tl_json {
-        let conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
-        let _ = crate::user_db::insert_match_timeline(&conn, &match_id, &tl.to_string());
-    }
 
+    let tl_json = match cached_tl_raw {
+        Some(raw) => serde_json::from_str::<serde_json::Value>(&raw).ok(),
+        None => {
+            let fetched = riot
+                .match_timeline_by_id(&region, &match_id)
+                .await
+                .ok()
+                .flatten();
+            if let Some(ref tl) = fetched {
+                let conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+                crate::user_db::insert_match_timeline(&conn, &match_id, &tl.to_string())
+                    .map_err(|e| e.to_string())?;
+            }
+            fetched
+        }
+    };
+
+    let _snap_guard = state.snapshot_lock.read().await;
     let snap_path = state.data_dir.join("snapshot.db");
     let snap = Connection::open_with_flags(
         &snap_path,
@@ -604,14 +658,15 @@ async fn analyze_cached_match(
     {
         let conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
         let metrics_json = serde_json::to_string(&report).map_err(|e| e.to_string())?;
-        let _ = conn.execute(
+        conn.execute(
             "INSERT INTO post_game_reports (match_id, puuid, deterministic_metrics_json, created_at)
              VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(match_id, puuid) DO UPDATE SET
                 deterministic_metrics_json = excluded.deterministic_metrics_json,
                 created_at = excluded.created_at",
             rusqlite::params![match_id, puuid, metrics_json, crate::user_db::now_iso()],
-        );
+        )
+        .map_err(|e| e.to_string())?;
     }
     Ok(report)
 }
