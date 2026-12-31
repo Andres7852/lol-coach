@@ -77,12 +77,21 @@ pub struct TeamDamageProfile {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BanSuggestion {
+    pub champ_id: i64,
+    pub games: i64,
+    pub winrate_against: Option<f64>,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DraftInsights {
     pub ally_profile: TeamDamageProfile,
     pub enemy_profile: TeamDamageProfile,
     pub estimated_win_prob: f64,
     pub alerts: Vec<String>,
     pub suggested_bans: Vec<i64>,
+    pub champ_bans: Vec<BanSuggestion>,
 }
 
 #[derive(Debug, Serialize)]
@@ -518,13 +527,25 @@ async fn import_lolcoach_runes(payload: RunePagePayload) -> Result<RuneImportOut
 
 #[tauri::command]
 async fn import_full_loadout(
+    state: State<'_, AppState>,
     runes: Option<RunePagePayload>,
     spells: Option<(i64, i64)>,
     item_set: Option<ItemSetPayload>,
+    flash_key: Option<String>,
 ) -> Result<FullLoadoutOutcome, String> {
     let info = discover_lockfile(&default_lockfile_paths())
         .ok_or_else(|| "Abre el cliente de League of Legends para importar.".to_string())?;
     let client = LcuClient::new(info).map_err(|e| e.to_string())?;
+
+    let saved_flash_key = {
+        let conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        load_settings(&conn)
+            .map(|s| s.flash_key)
+            .unwrap_or_else(|_| "F".to_string())
+    };
+    let effective_flash = flash_key
+        .filter(|k| k == "D" || k == "F")
+        .unwrap_or(saved_flash_key);
 
     let mut outcome = FullLoadoutOutcome {
         runes: None,
@@ -541,8 +562,11 @@ async fn import_full_loadout(
     }
     if let Some((s1, s2)) = spells {
         if s1 > 0 && s2 > 0 {
-            match client.set_summoner_spells(s1, s2).await {
-                Ok(()) => outcome.spells = Some("Hechizos aplicados en sala".to_string()),
+            let (ordered1, ordered2) = crate::lcu::order_summoner_spells(s1, s2, &effective_flash);
+            match client.set_summoner_spells(ordered1, ordered2).await {
+                Ok(()) => {
+                    outcome.spells = Some(format!("Hechizos aplicados (Flash en {effective_flash})"))
+                }
                 Err(e) => outcome
                     .warnings
                     .push(format!("Hechizos (solo funciona dentro de Champ Select): {e}")),
@@ -671,6 +695,7 @@ async fn get_draft_insights(
     enemy_ids: Vec<i64>,
     banned_ids: Vec<i64>,
     target_role: String,
+    selected_champ_id: Option<i64>,
 ) -> Result<DraftInsights, String> {
     let _guard = state.snapshot_lock.read().await;
     let snap_path = state.data_dir.join("snapshot.db");
@@ -757,12 +782,56 @@ async fn get_draft_insights(
         }
     }
 
+    let mut champ_bans = Vec::new();
+    if let Some(sel_id) = selected_champ_id.filter(|&id| id > 0) {
+        if let Ok(mut stmt) = snap.prepare(
+            "SELECT enemy_champ_id, SUM(games), SUM(wins) FROM matchup_stats
+             WHERE patch = ?1 AND champ_id = ?2 AND role = ?3
+             GROUP BY enemy_champ_id
+             HAVING SUM(games) >= 1",
+        ) {
+            let mut rows_vec: Vec<(i64, i64, f64)> = stmt
+                .query_map(rusqlite::params![patch, sel_id, target_role], |r| {
+                    let eid: i64 = r.get(0)?;
+                    let g: i64 = r.get(1)?;
+                    let w: i64 = r.get(2)?;
+                    Ok((eid, g, w))
+                })
+                .ok()
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter(|(eid, _, _)| !excluded.contains(eid))
+                .map(|(eid, g, w)| {
+                    // Lower winrate for our champion = stronger counter to ban.
+                    let smooth_my_wr = (w as f64 + 5.0) / (g as f64 + 10.0);
+                    let wr_against = (((1.0 - smooth_my_wr) * 1000.0).round()) / 10.0;
+                    (eid, g, wr_against)
+                })
+                .collect();
+            rows_vec.sort_by(|a, b| {
+                b.2.partial_cmp(&a.2)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| b.1.cmp(&a.1))
+            });
+            for (eid, g, wr_against) in rows_vec.into_iter().take(5) {
+                champ_bans.push(BanSuggestion {
+                    champ_id: eid,
+                    games: g,
+                    winrate_against: Some(wr_against),
+                    reason: format!("{wr_against}% contra ti ({g}p)"),
+                });
+            }
+        }
+    }
+
     Ok(DraftInsights {
         ally_profile,
         enemy_profile,
         estimated_win_prob: ((prob.clamp(30.0, 70.0)) * 10.0).round() / 10.0,
         alerts,
         suggested_bans,
+        champ_bans,
     })
 }
 

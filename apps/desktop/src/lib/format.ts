@@ -8,6 +8,19 @@ export const QUEUE_LABELS: Record<number, string> = {
   450: "ARAM",
 };
 
+export const ROLE_LABELS: Record<string, string> = {
+  TOP: "TOP",
+  JUNGLE: "JUNGLE",
+  MIDDLE: "MIDDLE",
+  BOTTOM: "ADC",
+  UTILITY: "SUPPORT",
+};
+
+export function formatRole(role?: string | null): string {
+  if (!role) return "—";
+  return ROLE_LABELS[role.toUpperCase()] ?? role.toUpperCase();
+}
+
 export function formatQueue(queueId: number): string {
   return QUEUE_LABELS[queueId] ?? `Cola ${queueId}`;
 }

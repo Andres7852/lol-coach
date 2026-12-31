@@ -17,6 +17,7 @@ import {
   onLcuPhaseChanged,
   onSyncProgress,
   syncActiveHistory,
+  updateSettings,
   type LoadoutAssets,
 } from "./lib/tauri";
 import { buildChampionIndex, SPOTLIGHT_CHAMPIONS } from "./lib/champions";
@@ -150,6 +151,17 @@ export function App() {
     }
   }
 
+  async function handleChangeFlashKey(nextKey: "D" | "F") {
+    if (!data) return;
+    const nextSettings = { ...data.settings, flash_key: nextKey };
+    setData({ ...data, settings: nextSettings });
+    try {
+      await updateSettings(nextSettings);
+    } catch (err) {
+      setError(String(err));
+    }
+  }
+
   function handleFriendsChange(next: FriendEntry[]) {
     if (!data) return;
     setData({ ...data, friends: next });
@@ -229,6 +241,8 @@ export function App() {
                 liveSession={liveSession}
                 championIndex={championIndex}
                 loadoutAssets={loadoutAssets}
+                flashKey={data.settings.flash_key === "D" ? "D" : "F"}
+                onChangeFlashKey={handleChangeFlashKey}
               />
             )}
 
@@ -239,6 +253,8 @@ export function App() {
                 liveSession={null}
                 championIndex={championIndex}
                 loadoutAssets={loadoutAssets}
+                flashKey={data.settings.flash_key === "D" ? "D" : "F"}
+                onChangeFlashKey={handleChangeFlashKey}
               />
             )}
 

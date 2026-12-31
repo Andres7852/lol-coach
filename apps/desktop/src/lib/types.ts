@@ -5,6 +5,7 @@ export interface AppSettings {
   snapshot_manifest_url: string;
   gemini_model: string;
   onboarding_done: boolean;
+  flash_key: "D" | "F";
 }
 
 export interface SnapshotMeta {

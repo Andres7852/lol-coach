@@ -9,6 +9,8 @@ interface FriendsViewProps {
   onChange: (next: FriendEntry[]) => void;
 }
 
+import { formatRole } from "../lib/format";
+
 const ROLES = ["TOP", "JUNGLE", "MIDDLE", "BOTTOM", "UTILITY"];
 
 export function FriendsView({ defaultRegion, friends, onChange }: FriendsViewProps) {
@@ -92,7 +94,7 @@ export function FriendsView({ defaultRegion, friends, onChange }: FriendsViewPro
             <select id="fr-role" className="input" value={role} onChange={(e) => setRole(e.target.value)}>
               {ROLES.map((r) => (
                 <option key={r} value={r}>
-                  {r}
+                  {formatRole(r)}
                 </option>
               ))}
             </select>
@@ -137,7 +139,7 @@ export function FriendsView({ defaultRegion, friends, onChange }: FriendsViewPro
                       <strong>{f.riot_id}</strong>
                     </td>
                     <td className="mono muted">{f.region}</td>
-                    <td className="mono">{f.preferred_roles.join(", ")}</td>
+                    <td className="mono">{f.preferred_roles.map(formatRole).join(", ")}</td>
                     <td className="mono">{poolLen} champs</td>
                     <td style={{ display: "flex", gap: 8 }}>
                       <button

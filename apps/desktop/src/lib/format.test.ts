@@ -1,11 +1,13 @@
 import { describe, expect, it } from "vitest";
-import { accountBadgeText, formatDuration, formatQueue, parseMatchSummary } from "./format";
+import { accountBadgeText, formatDuration, formatQueue, formatRole, parseMatchSummary } from "./format";
 
 describe("format helpers", () => {
-  it("formats queues and durations cleanly", () => {
+  it("formats queues, roles, and durations cleanly", () => {
     expect(formatQueue(420)).toBe("SoloQ");
     expect(formatQueue(440)).toBe("Flex");
     expect(formatQueue(999)).toBe("Cola 999");
+    expect(formatRole("UTILITY")).toBe("SUPPORT");
+    expect(formatRole("BOTTOM")).toBe("ADC");
     expect(formatDuration(185)).toBe("3:05");
   });
 

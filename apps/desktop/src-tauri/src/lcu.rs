@@ -7,6 +7,19 @@ use thiserror::Error;
 
 pub const DEDICATED_RUNE_PAGE_NAME: &str = "LoLCoach";
 pub const DEDICATED_ITEM_SET_UID: &str = "LOL_LOLCOACH_ACTIVE";
+pub const FLASH_SPELL_ID: i64 = 4;
+
+/// Orders summoner spells according to the user's preferred Flash slot (`"D"` = spell1, `"F"` = spell2).
+pub fn order_summoner_spells(spell_a: i64, spell_b: i64, flash_key: &str) -> (i64, i64) {
+    let want_flash_first = flash_key.eq_ignore_ascii_case("D");
+    if spell_a == FLASH_SPELL_ID {
+        if want_flash_first { (spell_a, spell_b) } else { (spell_b, spell_a) }
+    } else if spell_b == FLASH_SPELL_ID {
+        if want_flash_first { (spell_b, spell_a) } else { (spell_a, spell_b) }
+    } else {
+        (spell_a, spell_b)
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum LcuError {
@@ -18,8 +31,12 @@ pub enum LcuError {
     Http(String),
     #[error("Unexpected LCU response (HTTP {0})")]
     Status(u16),
+    #[error("LCU rechazó la petición (HTTP {status}): {detail}")]
+    StatusDetail { status: u16, detail: String },
     #[error("No hay espacios libres para crear la página de runas 'LoLCoach'. Libera 1 espacio en el cliente de LoL.")]
     RuneSlotsFull,
+    #[error("Runas incompletas: se esperaban 9 runas válidas, se recibieron {0}.")]
+    InvalidRunes(usize),
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -498,62 +515,109 @@ impl LcuClient {
         &self,
         payload: &RunePagePayload,
     ) -> Result<RuneImportOutcome, LcuError> {
+        let valid_perks: Vec<i64> = payload
+            .selected_perk_ids
+            .iter()
+            .copied()
+            .filter(|&id| id > 0)
+            .collect();
+        if valid_perks.len() != 9 {
+            return Err(LcuError::InvalidRunes(valid_perks.len()));
+        }
+
         let raw = self.get_json("/lol-perks/v1/pages").await?;
         let pages = raw.as_array().cloned().unwrap_or_default();
         let body = serde_json::json!({
             "name": DEDICATED_RUNE_PAGE_NAME,
             "primaryStyleId": payload.primary_style_id,
             "subStyleId": payload.sub_style_id,
-            "selectedPerkIds": payload.selected_perk_ids,
-            "current": true
+            "selectedPerkIds": valid_perks,
+            "current": true,
+            "isActive": true,
+            "order": 0
         });
 
-        match plan_rune_page_upsert(&pages) {
-            RuneUpsertPlan::UpdateExisting { page_id } => {
-                let resp = self
+        let existing_id = match plan_rune_page_upsert(&pages) {
+            RuneUpsertPlan::UpdateExisting { page_id } => Some(page_id),
+            RuneUpsertPlan::CreateNew => None,
+        };
+
+        // First try PUT when our dedicated LoLCoach page already exists.
+        if let Some(page_id) = existing_id {
+            let put_resp = self
+                .http
+                .put(self.url(&format!("/lol-perks/v1/pages/{page_id}"))?)
+                .header("Authorization", self.info.auth_header())
+                .json(&body)
+                .send()
+                .await
+                .map_err(|e| LcuError::Http(e.to_string()))?;
+            if put_resp.status().is_success() {
+                let _ = self
                     .http
-                    .put(self.url(&format!("/lol-perks/v1/pages/{page_id}"))?)
+                    .put(self.url("/lol-perks/v1/currentpage")?)
                     .header("Authorization", self.info.auth_header())
-                    .json(&body)
+                    .json(&page_id)
                     .send()
-                    .await
-                    .map_err(|e| LcuError::Http(e.to_string()))?;
-                if !resp.status().is_success() {
-                    return Err(LcuError::Status(resp.status().as_u16()));
-                }
-                Ok(RuneImportOutcome {
+                    .await;
+                return Ok(RuneImportOutcome {
                     action: "updated".to_string(),
                     page_name: DEDICATED_RUNE_PAGE_NAME.to_string(),
                     page_id,
-                })
+                });
             }
-            RuneUpsertPlan::CreateNew => {
-                let resp = self
-                    .http
-                    .post(self.url("/lol-perks/v1/pages")?)
-                    .header("Authorization", self.info.auth_header())
-                    .json(&body)
-                    .send()
-                    .await
-                    .map_err(|e| LcuError::Http(e.to_string()))?;
-                let status = resp.status().as_u16();
-                if status == 400 || status == 409 {
-                    return Err(LcuError::RuneSlotsFull);
-                }
-                if !resp.status().is_success() {
-                    return Err(LcuError::Status(status));
-                }
-                let created: serde_json::Value = resp
-                    .json()
-                    .await
-                    .map_err(|e| LcuError::Http(e.to_string()))?;
-                Ok(RuneImportOutcome {
-                    action: "created".to_string(),
-                    page_name: DEDICATED_RUNE_PAGE_NAME.to_string(),
-                    page_id: created.get("id").and_then(|v| v.as_i64()).unwrap_or(0),
-                })
-            }
+            // Fallback on newer clients where PUT is strict: delete only our LoLCoach page and recreate.
+            let _ = self
+                .http
+                .delete(self.url(&format!("/lol-perks/v1/pages/{page_id}"))?)
+                .header("Authorization", self.info.auth_header())
+                .send()
+                .await;
         }
+
+        let resp = self
+            .http
+            .post(self.url("/lol-perks/v1/pages")?)
+            .header("Authorization", self.info.auth_header())
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| LcuError::Http(e.to_string()))?;
+        let status = resp.status().as_u16();
+        if !resp.status().is_success() {
+            let detail = resp.text().await.unwrap_or_default();
+            let lower = detail.to_ascii_lowercase();
+            if lower.contains("max") || lower.contains("limit") || status == 409 {
+                return Err(LcuError::RuneSlotsFull);
+            }
+            return Err(LcuError::StatusDetail {
+                status,
+                detail: detail.chars().take(180).collect(),
+            });
+        }
+        let created: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| LcuError::Http(e.to_string()))?;
+        let new_id = created.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+        if new_id > 0 {
+            let _ = self
+                .http
+                .put(self.url("/lol-perks/v1/currentpage")?)
+                .header("Authorization", self.info.auth_header())
+                .json(&new_id)
+                .send()
+                .await;
+        }
+        Ok(RuneImportOutcome {
+            action: if existing_id.is_some() {
+                "updated".to_string()
+            } else {
+                "created".to_string()
+            },
+            page_name: DEDICATED_RUNE_PAGE_NAME.to_string(),
+            page_id: new_id,
+        })
     }
 
     pub async fn set_summoner_spells(&self, spell1_id: i64, spell2_id: i64) -> Result<(), LcuError> {
@@ -621,6 +685,8 @@ impl LcuClient {
             "uid": DEDICATED_ITEM_SET_UID,
             "title": payload.title,
             "type": "custom",
+            "map": "SR",
+            "mode": "CLASSIC",
             "sortrank": 0,
             "priority": true,
             "isGlobalForMaps": false,
@@ -638,7 +704,7 @@ impl LcuClient {
             .into_iter()
             .filter(|s| s.get("uid").and_then(|v| v.as_str()) != Some(DEDICATED_ITEM_SET_UID))
             .collect();
-        sets.insert(0, new_set);
+        sets.insert(0, new_set.clone());
 
         let now_ms = chrono::Utc::now().timestamp_millis();
         container["timestamp"] = serde_json::json!(now_ms);
@@ -652,10 +718,28 @@ impl LcuClient {
             .send()
             .await
             .map_err(|e| LcuError::Http(e.to_string()))?;
-        if !resp.status().is_success() {
-            return Err(LcuError::Status(resp.status().as_u16()));
+        if resp.status().is_success() {
+            return Ok(payload.title.clone());
         }
-        Ok(payload.title.clone())
+
+        // Fallback: some client builds accept POST with the single set payload.
+        let put_status = resp.status().as_u16();
+        let put_detail = resp.text().await.unwrap_or_default();
+        let post_resp = self
+            .http
+            .post(self.url(&path)?)
+            .header("Authorization", self.info.auth_header())
+            .json(&new_set)
+            .send()
+            .await
+            .map_err(|e| LcuError::Http(e.to_string()))?;
+        if post_resp.status().is_success() {
+            return Ok(payload.title.clone());
+        }
+        Err(LcuError::StatusDetail {
+            status: put_status,
+            detail: put_detail.chars().take(180).collect(),
+        })
     }
 }
 
@@ -703,6 +787,15 @@ mod tests {
         assert_eq!(sanitized.my_team[2].label, "Aliado 3");
         assert_eq!(sanitized.my_team[2].premade_riot_id, None);
         assert_eq!(sanitized.their_team[0].label, "Rival 1");
+    }
+
+    #[test]
+    fn order_summoner_spells_respects_flash_key_d_or_f() {
+        assert_eq!(order_summoner_spells(4, 14, "D"), (4, 14));
+        assert_eq!(order_summoner_spells(14, 4, "D"), (4, 14));
+        assert_eq!(order_summoner_spells(4, 14, "F"), (14, 4));
+        assert_eq!(order_summoner_spells(11, 4, "F"), (11, 4));
+        assert_eq!(order_summoner_spells(14, 12, "F"), (14, 12));
     }
 
     #[test]

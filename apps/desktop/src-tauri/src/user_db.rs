@@ -20,6 +20,7 @@ pub struct AppSettings {
     pub snapshot_manifest_url: String,
     pub gemini_model: String,
     pub onboarding_done: bool,
+    pub flash_key: String,
 }
 
 impl Default for AppSettings {
@@ -33,6 +34,7 @@ impl Default for AppSettings {
                     .to_string(),
             gemini_model: "gemini-3.5-flash".to_string(),
             onboarding_done: false,
+            flash_key: "F".to_string(),
         }
     }
 }
@@ -209,6 +211,11 @@ pub fn load_settings(conn: &Connection) -> Result<AppSettings, UserDbError> {
     if let Some(v) = get_setting(conn, "onboarding_done")? {
         s.onboarding_done = v == "true";
     }
+    if let Some(v) = get_setting(conn, "flash_key")? {
+        if v == "D" || v == "F" {
+            s.flash_key = v;
+        }
+    }
     Ok(s)
 }
 
@@ -223,6 +230,8 @@ pub fn save_settings(conn: &Connection, settings: &AppSettings) -> Result<(), Us
         "onboarding_done",
         if settings.onboarding_done { "true" } else { "false" },
     )?;
+    let fk = if settings.flash_key == "D" { "D" } else { "F" };
+    set_setting(conn, "flash_key", fk)?;
     Ok(())
 }
 

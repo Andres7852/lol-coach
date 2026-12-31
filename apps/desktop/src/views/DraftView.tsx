@@ -17,6 +17,7 @@ import {
   type LoadoutAssets,
   type TeamDraftPlan,
 } from "../lib/tauri";
+import { formatRole } from "../lib/format";
 import { resolveChampion, type ChampionIndex } from "../lib/champions";
 import { ChampionAvatar } from "../components/ChampionAvatar";
 
@@ -26,9 +27,19 @@ interface DraftViewProps {
   liveSession: SanitizedChampSelect | null;
   championIndex: ChampionIndex;
   loadoutAssets: LoadoutAssets | null;
+  flashKey: "D" | "F";
+  onChangeFlashKey: (key: "D" | "F") => Promise<void>;
 }
 
 const ROLES = ["TOP", "JUNGLE", "MIDDLE", "BOTTOM", "UTILITY"];
+
+function orderSpellsForDisplay(spells: number[], flashKey: "D" | "F"): number[] {
+  if (spells.length < 2) return spells;
+  const [a, b] = spells;
+  if (a === 4) return flashKey === "D" ? [a, b] : [b, a];
+  if (b === 4) return flashKey === "D" ? [b, a] : [a, b];
+  return [a, b];
+}
 
 export function DraftView({
   mode,
@@ -36,6 +47,8 @@ export function DraftView({
   liveSession,
   championIndex,
   loadoutAssets,
+  flashKey,
+  onChangeFlashKey,
 }: DraftViewProps) {
   const [session, setSession] = useState<SanitizedChampSelect | null>(liveSession);
   const [role, setRole] = useState(liveSession?.assigned_position || "MIDDLE");
@@ -102,10 +115,15 @@ export function DraftView({
         setCandidates(recs);
         setAnalyzedRole(effectiveRole);
 
-        const ins = await getDraftInsights(allAllyIds, allEnemyIds, bans, effectiveRole);
-        setInsights(ins);
-
         const localPick = activeSession?.my_team.find((s) => s.is_local_player)?.champion_id ?? 0;
+        const ins = await getDraftInsights(
+          allAllyIds,
+          allEnemyIds,
+          bans,
+          effectiveRole,
+          localPick > 0 ? localPick : null
+        );
+        setInsights(ins);
         const laneEnemy =
           activeSession?.their_team.find((s) => s.assigned_position === effectiveRole)
             ?.champion_id ?? null;
@@ -173,9 +191,14 @@ export function DraftView({
         session?.their_team.find((s) => s.assigned_position === role)?.champion_id ?? null;
       const build = await getDynamicBuild(cand.champ_id, role, laneEnemy || null, enemyTeamIds);
       if (!build) {
-        setError(`Aún no hay suficientes partidas para builds de ${cand.name} en ${role}.`);
+        setError(`Aún no hay suficientes partidas para builds de ${cand.name} en ${formatRole(role)}.`);
       }
       setSelectedBuild(build);
+      // Also fetch champ-specific counter bans for the selected champion.
+      const allAllyIds = (session?.my_team ?? []).map((s) => s.champion_id).filter((id) => id > 0);
+      const bans = [...(session?.ally_bans ?? []), ...(session?.enemy_bans ?? [])];
+      const ins = await getDraftInsights(allAllyIds, enemyTeamIds, bans, role, cand.champ_id);
+      setInsights(ins);
     } catch (err) {
       setError(String(err));
     }
@@ -215,14 +238,16 @@ export function DraftView({
         runes: runesPayload,
         spells: spellsPayload,
         itemSet: itemSetPayload,
+        flashKey,
       });
 
       const okParts = [res.runes, res.spells, res.item_set].filter(Boolean);
-      const msg =
-        okParts.length > 0
-          ? `Opción #${opt.option_index} importada: ${okParts.join(" · ")}`
-          : "No se pudo importar ningún elemento.";
-      setStatus(res.warnings.length > 0 ? `${msg} (${res.warnings.join(" | ")})` : msg);
+      if (okParts.length > 0) {
+        setStatus(`Opción #${opt.option_index} importada: ${okParts.join(" · ")}`);
+      }
+      if (res.warnings.length > 0) {
+        setError(res.warnings.join("  |  "));
+      }
     } catch (err) {
       setError(String(err));
     } finally {
@@ -295,10 +320,28 @@ export function DraftView({
           >
             {ROLES.map((r) => (
               <option key={r} value={r}>
-                {r}
+                {formatRole(r)}
               </option>
             ))}
           </select>
+          <div
+            className="status-pill mono"
+            style={{ gap: 4, padding: "4px 6px" }}
+            title="Tecla donde prefieres Destello (Flash)"
+          >
+            <span className="subtle" style={{ fontSize: 11, marginRight: 2 }}>Flash:</span>
+            {(["D", "F"] as const).map((k) => (
+              <button
+                key={k}
+                type="button"
+                className={`btn ${flashKey === k ? "btn-primary" : ""}`}
+                style={{ padding: "2px 8px", fontSize: 11 }}
+                onClick={() => void onChangeFlashKey(k)}
+              >
+                {k}
+              </button>
+            ))}
+          </div>
           <button
             type="button"
             className="btn btn-primary btn-glow"
@@ -390,7 +433,7 @@ export function DraftView({
             </div>
 
             <div>
-              <span className="stat-label">Smart Bans ({analyzedRole ?? role})</span>
+              <span className="stat-label">Bans generales ({formatRole(analyzedRole ?? role)})</span>
               <div style={{ display: "flex", gap: 6, marginTop: 6, flexWrap: "wrap" }}>
                 {insights.suggested_bans.length === 0 ? (
                   <span className="subtle" style={{ fontSize: 12 }}>Sin bans sugeridos</span>
@@ -405,6 +448,28 @@ export function DraftView({
                   ))
                 )}
               </div>
+              {insights.champ_bans.length > 0 && (
+                <div style={{ marginTop: 10 }}>
+                  <span className="stat-label" style={{ color: "var(--danger)" }}>
+                    Bans vs tu pick
+                  </span>
+                  <div style={{ display: "flex", gap: 6, marginTop: 5, flexWrap: "wrap" }}>
+                    {insights.champ_bans.map((ban) => (
+                      <div
+                        key={ban.champ_id}
+                        style={{ display: "flex", alignItems: "center", gap: 4 }}
+                        title={ban.reason}
+                      >
+                        <ChampionAvatar
+                          champion={resolveChamp(ban.champ_id)}
+                          size={28}
+                          ring="danger"
+                        />
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
             </div>
           </div>
 
@@ -451,7 +516,7 @@ export function DraftView({
                           slot.label
                         )}
                       </td>
-                      <td className="mono muted">{slot.assigned_position || "—"}</td>
+                      <td className="mono muted">{formatRole(slot.assigned_position)}</td>
                       <td>
                         {slot.champion_id > 0 ? (
                           <div className="champ-cell">
@@ -536,12 +601,11 @@ export function DraftView({
                 <ChampionAvatar champion={buildChamp} size={52} ring="accent" />
                 <div>
                   <h3>
-                    3 Opciones Top · {buildChamp?.name ?? `Champ #${selectedBuild.champ_id}`} (
-                    {selectedBuild.role})
+                    3 Opciones Top · {buildChamp?.name ?? `Champ #${selectedBuild.champ_id}`}
                   </h3>
                   <span className="subtle mono" style={{ fontSize: 12 }}>
                     {selectedBuild.source_scope} · {selectedBuild.winrate}% WR ({selectedBuild.games}{" "}
-                    partidas)
+                    partidas) · {formatRole(selectedBuild.role)}
                   </span>
                 </div>
               </div>
@@ -579,18 +643,36 @@ export function DraftView({
                 {/* Summoner spells */}
                 {opt.spells.length > 0 && (
                   <div className="asset-row">
-                    <span className="asset-label">Hechizos</span>
+                    <span className="asset-label">Hechizos (D / F)</span>
                     <div className="asset-icons">
-                      {opt.spells.map((sid) => {
+                      {orderSpellsForDisplay(opt.spells, flashKey).map((sid, sidx) => {
                         const sp = loadoutAssets?.spells[sid];
+                        const keyLbl = sidx === 0 ? "D" : "F";
                         return (
-                          <img
-                            key={sid}
-                            className="asset-icon"
-                            src={sp?.icon_url}
-                            alt={sp?.name ?? `Spell ${sid}`}
-                            title={sp?.name ?? `Spell ${sid}`}
-                          />
+                          <div key={`${sid}-${keyLbl}`} style={{ position: "relative" }}>
+                            <img
+                              className="asset-icon"
+                              src={sp?.icon_url}
+                              alt={sp?.name ?? `Spell ${sid}`}
+                              title={`${sp?.name ?? `Spell ${sid}`} (${keyLbl})`}
+                            />
+                            <span
+                              className="mono"
+                              style={{
+                                position: "absolute",
+                                right: -3,
+                                bottom: -4,
+                                fontSize: 9,
+                                fontWeight: 700,
+                                background: "var(--bg)",
+                                border: "1px solid var(--border-strong)",
+                                borderRadius: 3,
+                                padding: "0 3px",
+                              }}
+                            >
+                              {keyLbl}
+                            </span>
+                          </div>
                         );
                       })}
                     </div>
@@ -692,7 +774,7 @@ export function DraftView({
       {candidates.length > 0 && (
         <section className="panel view-enter">
           <div className="panel-header">
-            <h3>Top recomendaciones ({analyzedRole ?? role})</h3>
+            <h3>Top recomendaciones ({formatRole(analyzedRole ?? role)})</h3>
             <span className="subtle mono" style={{ fontSize: 12 }}>
               Empirical-Bayes · KR/EUW Master+ + Pro + Personal
             </span>

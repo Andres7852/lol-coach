@@ -137,12 +137,20 @@ export interface TeamDamageProfile {
   frontline: number;
 }
 
+export interface BanSuggestion {
+  champ_id: number;
+  games: number;
+  winrate_against: number | null;
+  reason: string;
+}
+
 export interface DraftInsights {
   ally_profile: TeamDamageProfile;
   enemy_profile: TeamDamageProfile;
   estimated_win_prob: number;
   alerts: string[];
   suggested_bans: number[];
+  champ_bans: BanSuggestion[];
 }
 
 export interface FullLoadoutOutcome {
@@ -270,13 +278,15 @@ export const getDraftInsights = (
   allyIds: number[],
   enemyIds: number[],
   bannedIds: number[],
-  targetRole: string
+  targetRole: string,
+  selectedChampId?: number | null
 ) =>
   invoke<DraftInsights>("get_draft_insights", {
     allyIds,
     enemyIds,
     bannedIds,
     targetRole,
+    selectedChampId: selectedChampId ?? null,
   });
 
 export const importFullLoadout = (payload: {
@@ -292,11 +302,13 @@ export const importFullLoadout = (payload: {
     core_items: number[];
     situational_items: number[];
   } | null;
+  flashKey?: "D" | "F" | null;
 }) =>
   invoke<FullLoadoutOutcome>("import_full_loadout", {
     runes: payload.runes ?? null,
     spells: payload.spells ?? null,
     itemSet: payload.itemSet ?? null,
+    flashKey: payload.flashKey ?? null,
   });
 
 export const onLcuPhaseChanged = (

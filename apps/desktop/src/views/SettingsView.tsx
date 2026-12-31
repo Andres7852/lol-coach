@@ -21,6 +21,7 @@ export function SettingsView({
   onUpdated,
 }: SettingsViewProps) {
   const [region, setRegion] = useState(settings.region);
+  const [flashKey, setFlashKey] = useState<"D" | "F">(settings.flash_key === "D" ? "D" : "F");
   const [manifestUrl, setManifestUrl] = useState(settings.snapshot_manifest_url);
   const [geminiModel, setGeminiModel] = useState(settings.gemini_model);
   const [riotKey, setRiotKey] = useState("");
@@ -35,6 +36,7 @@ export function SettingsView({
       await updateSettings({
         ...settings,
         region,
+        flash_key: flashKey,
         snapshot_manifest_url: manifestUrl.trim(),
         gemini_model: geminiModel.trim() || "gemini-3.5-flash",
       });
@@ -97,14 +99,27 @@ export function SettingsView({
             </select>
           </div>
           <div className="field">
-            <label htmlFor="st-model">Modelo Gemini</label>
-            <input
-              id="st-model"
+            <label htmlFor="st-flash">Tecla de Destello (Flash)</label>
+            <select
+              id="st-flash"
               className="input mono"
-              value={geminiModel}
-              onChange={(e) => setGeminiModel(e.target.value)}
-            />
+              value={flashKey}
+              onChange={(e) => setFlashKey(e.target.value === "D" ? "D" : "F")}
+            >
+              <option value="F">Flash en F (F)</option>
+              <option value="D">Flash en D (D)</option>
+            </select>
           </div>
+        </div>
+
+        <div className="field">
+          <label htmlFor="st-model">Modelo Gemini</label>
+          <input
+            id="st-model"
+            className="input mono"
+            value={geminiModel}
+            onChange={(e) => setGeminiModel(e.target.value)}
+          />
         </div>
 
         <div className="field">
