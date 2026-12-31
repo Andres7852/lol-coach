@@ -141,9 +141,14 @@ def aggregate_soloq_records(records: list[dict[str, Any]]) -> dict[str, list[dic
                 targets.append((patch, rgroup, cid, role, opp_cid))
             rune_sig = json.dumps({"runes": p.get("runes") or {}}, sort_keys=True)
             spell_sig = json.dumps({"spells": p.get("spells") or []}, sort_keys=True)
-            core_source = p.get("purchase_order") or p.get("final_items") or []
+            purchase_order = p.get("purchase_order") or []
+            core_source = purchase_order or p.get("final_items") or []
             core_sig = json.dumps({"items": core_source[:3]}, sort_keys=True)
-            sit_source = (p.get("final_items") or [])[2:6]
+            sit_source = (
+                purchase_order[3:6]
+                if len(purchase_order) > 3
+                else (p.get("final_items") or [])[3:6]
+            )
             sit_sig = json.dumps({"items": sit_source}, sort_keys=True) if sit_source else None
 
             for bkey in targets:

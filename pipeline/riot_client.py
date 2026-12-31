@@ -18,6 +18,10 @@ class RiotRateLimitedError(RiotClientError):
     """Raised when Riot API rate limits persist beyond max retries."""
 
 
+class RiotAuthError(RiotClientError):
+    """Raised when Riot API rejects credentials (HTTP 401/403)."""
+
+
 def _scrub(text: str, secret: str) -> str:
     return text.replace(secret, "[REDACTED]") if secret else text
 
@@ -125,10 +129,18 @@ class RiotClient:
                     )
                 self._sleep(float(2**attempt))
                 continue
+            if status in (401, 403):
+                safe_body = _scrub(response.text[:200], self._api_key)
+                raise RiotAuthError(f"HTTP {status} calling {url}: {safe_body}")
             if status >= 400:
                 safe_body = _scrub(response.text[:200], self._api_key)
                 raise RiotClientError(f"HTTP {status} calling {url}: {safe_body}")
 
-            return response.json()
+            try:
+                return response.json()
+            except ValueError as exc:
+                raise RiotClientError(
+                    _scrub(f"Invalid JSON calling {url}: {exc}", self._api_key)
+                ) from None
 
         raise RiotClientError(f"Unexpected retry exhaustion calling {url}")

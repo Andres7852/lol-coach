@@ -138,6 +138,22 @@ def test_recommended_builds_groups_rune_pages_and_items_by_frequency():
     assert core_items[0]["items"] == [6655, 3020]
 
 
+def test_situational_items_uses_purchase_order_not_inventory_slots():
+    rec = _record("KR_1", "KR", "MASTER+")
+    ahri = next(p for p in rec["participants"] if p["champ_id"] == 103)
+    # Player rearranged boots to slot 5; purchase order has true build sequence.
+    ahri["final_items"] = [3157, 3089, 4645, 6655, 3135, 3020]
+    ahri["purchase_order"] = [6655, 3020, 3089, 3157, 4645, 3135]
+    tables = aggregate_soloq_records([rec])
+    build = next(
+        r
+        for r in tables["recommended_builds"]
+        if r["region_group"] == "GLOBAL_HIGH" and r["champ_id"] == 103 and r["enemy_champ_id"] == 0
+    )
+    assert json.loads(build["core_items_json"])[0]["items"] == [6655, 3020, 3089]
+    assert json.loads(build["situational_items_json"])[0]["items"] == [3157, 4645, 3135]
+
+
 def test_aggregate_pro_games_maps_champion_names_and_skips_unknowns():
     games = [
         {

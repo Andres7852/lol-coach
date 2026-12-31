@@ -130,3 +130,32 @@ def test_build_snapshot_leaves_existing_output_intact_on_failure(tmp_path):
     assert sentinel_zst.read_bytes() == b"VALID_OLD_SNAPSHOT"
     assert sentinel_manifest.read_text(encoding="utf-8") == '{"snapshot_version":"old"}'
     assert not list(out_dir.glob("*.tmp*"))
+
+
+def test_save_rolling_cache_sorts_patches_numerically(tmp_path):
+    from pipeline.build_snapshot import _save_rolling_cache
+
+    cache_path = tmp_path / "rolling_matches.jsonl"
+    records = [
+        {"match_id": "m8", "patch": "16.8"},
+        {"match_id": "m9", "patch": "16.9"},
+        {"match_id": "m10", "patch": "16.10"},
+    ]
+    kept = _save_rolling_cache(cache_path, records, keep_patches=2)
+    assert {r["patch"] for r in kept} == {"16.9", "16.10"}
+
+
+def test_build_champ_name_map_matches_english_aliases_and_punctuation():
+    from pipeline.build_snapshot import _build_champ_name_map
+
+    champions = [
+        {"champ_id": 11, "name": "Maestro Yi", "key_name": "MasterYi"},
+        {"champ_id": 20, "name": "Nunu y Willump", "key_name": "Nunu"},
+    ]
+    english_aliases = {11: "Master Yi", 20: "Nunu & Willump"}
+    mapping = _build_champ_name_map(champions, english_names=english_aliases)
+    assert mapping["master yi"] == 11
+    assert mapping["maestro yi"] == 11
+    assert mapping["masteryi"] == 11
+    assert mapping["nunu & willump"] == 20
+    assert mapping["nunu y willump"] == 20

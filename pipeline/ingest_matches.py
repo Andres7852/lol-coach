@@ -11,7 +11,12 @@ from pipeline.normalize import (
     normalize_role,
     platform_to_routing,
 )
-from pipeline.riot_client import RiotClient, RiotClientError, RiotRateLimitedError
+from pipeline.riot_client import (
+    RiotAuthError,
+    RiotClient,
+    RiotClientError,
+    RiotRateLimitedError,
+)
 
 _HIGH_ELO_TIERS: frozenset[str] = frozenset({"CHALLENGER", "GRANDMASTER", "MASTER"})
 _MAJOR_MONSTERS: frozenset[str] = frozenset(
@@ -66,8 +71,11 @@ def _extract_timeline_features(
             out[pid]["obj_participations"] = None
         return out
 
-    # Map each participant to their enemy lane opponent by normalized role.
+    # Map each participant to their enemy lane opponent(s) by normalized role.
+    # For bot-lane roles (BOTTOM/UTILITY), both enemy ADC and Support are lane opponents
+    # so standard 2v2 deaths are not misclassified as ganks.
     opponent_of: dict[int, int] = {}
+    lane_opponents_of: dict[int, set[int]] = {}
     role_to_pids: dict[tuple[int, str], int] = {}
     for pid, p in participants_by_id.items():
         role_to_pids[(p["team_id"], p["role"])] = pid
@@ -76,6 +84,15 @@ def _extract_timeline_features(
         opp = role_to_pids.get((enemy_team, p["role"]))
         if opp is not None:
             opponent_of[pid] = opp
+        if p["role"] in ("BOTTOM", "UTILITY"):
+            lane_set = {
+                role_to_pids[(enemy_team, r)]
+                for r in ("BOTTOM", "UTILITY")
+                if (enemy_team, r) in role_to_pids
+            }
+        else:
+            lane_set = {opp} if opp is not None else set()
+        lane_opponents_of[pid] = lane_set
 
     for frame_idx, key_gold, key_cs, set_cs10 in (
         (10, "gd10", "csd10", True),
@@ -109,19 +126,32 @@ def _extract_timeline_features(
                 victim = int(ev.get("victimId", 0))
                 if victim in out:
                     out[victim]["deaths_pre10"] += 1
-                    opp_id = opponent_of.get(victim)
+                    lane_opps = lane_opponents_of.get(victim, set())
                     attackers = [int(ev.get("killerId", 0))] + [
                         int(a) for a in ev.get("assistingParticipantIds") or []
                     ]
-                    if any(a > 0 and a != opp_id for a in attackers):
+                    if any(a > 0 and a not in lane_opps for a in attackers):
                         out[victim]["gank_deaths_pre10"] += 1
             elif etype == "ITEM_PURCHASED":
                 pid = int(ev.get("participantId", 0))
                 item_id = int(ev.get("itemId", 0))
                 if pid in out and item_id > 0:
                     order = out[pid]["purchase_order"]
-                    if len(order) < 20:
+                    if len(order) < 60:
                         order.append(item_id)
+            elif etype == "ITEM_UNDO":
+                pid = int(ev.get("participantId", 0))
+                before_id = int(ev.get("beforeId", 0))
+                after_id = int(ev.get("afterId", 0))
+                if pid in out:
+                    order = out[pid]["purchase_order"]
+                    if before_id > 0:
+                        for idx in range(len(order) - 1, -1, -1):
+                            if order[idx] == before_id:
+                                order.pop(idx)
+                                break
+                    if after_id > 0 and len(order) < 60:
+                        order.append(after_id)
             elif etype == "ELITE_MONSTER_KILL":
                 if ev.get("monsterType") not in _MAJOR_MONSTERS:
                     continue
@@ -194,6 +224,13 @@ def extract_match_record(
             int(p.get(f"item{i}", 0)) for i in range(6) if int(p.get(f"item{i}", 0)) > 0
         ]
         tl = tl_features[pid] if tl_features is not None else {}
+        final_set = set(final_items)
+        filtered_order: list[int] = []
+        seen_items: set[int] = set()
+        for item_id in tl.get("purchase_order", []):
+            if item_id in final_set and item_id not in seen_items:
+                filtered_order.append(item_id)
+                seen_items.add(item_id)
         t_dmg = team_dmg[team_id]
         participants.append(
             {
@@ -219,7 +256,7 @@ def extract_match_record(
                 "deaths_pre10": tl.get("deaths_pre10"),
                 "gank_deaths_pre10": tl.get("gank_deaths_pre10"),
                 "obj_participations": tl.get("obj_participations"),
-                "purchase_order": tl.get("purchase_order", []),
+                "purchase_order": filtered_order,
             }
         )
 
@@ -282,13 +319,19 @@ def sample_region_matches(
     local_seen = set(seen_match_ids)
 
     try:
-        for tier in elo_tiers:
-            if len(collected) >= max_new_matches:
-                break
+        num_tiers = len(elo_tiers)
+        if num_tiers == 0 or max_new_matches <= 0:
+            return collected
+        base_quota, remainder = divmod(max_new_matches, num_tiers)
+        for idx, tier in enumerate(elo_tiers):
+            tier_quota = base_quota + (1 if idx < remainder else 0)
+            if tier_quota <= 0:
+                continue
+            tier_collected = 0
             puuids = _fetch_seed_puuids(client, platform_host, tier)
             bucket_label = "MASTER+" if tier.upper() in _HIGH_ELO_TIERS else tier.upper()
             for puuid in puuids:
-                if len(collected) >= max_new_matches:
+                if tier_collected >= tier_quota:
                     break
                 ids_url = (
                     f"{routing_host}/lol/match/v5/matches/by-puuid/{puuid}/ids"
@@ -298,7 +341,7 @@ def sample_region_matches(
                 if not isinstance(match_ids, list):
                     continue
                 for mid in match_ids:
-                    if len(collected) >= max_new_matches:
+                    if tier_collected >= tier_quota:
                         break
                     if mid in local_seen:
                         continue
@@ -309,15 +352,21 @@ def sample_region_matches(
                     tl_json = client.get_json(
                         f"{routing_host}/lol/match/v5/matches/{mid}/timeline"
                     )
-                    record = extract_match_record(
-                        match_json,
-                        tl_json if isinstance(tl_json, dict) else None,
-                        region=platform,
-                        elo_tier=bucket_label,
-                        min_duration_sec=min_duration_sec,
-                    )
+                    try:
+                        record = extract_match_record(
+                            match_json,
+                            tl_json if isinstance(tl_json, dict) else None,
+                            region=platform,
+                            elo_tier=bucket_label,
+                            min_duration_sec=min_duration_sec,
+                        )
+                    except (KeyError, TypeError, ValueError):
+                        continue
                     if record is not None:
                         collected.append(record)
+                        tier_collected += 1
+    except RiotAuthError:
+        raise
     except (RiotRateLimitedError, RiotClientError):
         return collected
 

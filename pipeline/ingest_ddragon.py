@@ -117,6 +117,16 @@ def fetch_static_data(
     }
 
 
+def fetch_english_champion_names(client: httpx.Client, version: str) -> dict[int, str]:
+    """Fetch champ_id -> en_US display name for matching Leaguepedia/Oracle's Elixir names."""
+    resp = client.get(f"{_DDRAGON_BASE}/cdn/{version}/data/en_US/champion.json")
+    resp.raise_for_status()
+    return {
+        int(raw["key"]): str(raw["name"])
+        for raw in resp.json().get("data", {}).values()
+    }
+
+
 def write_static_data(
     conn: sqlite3.Connection, data: dict[str, list[dict[str, Any]]]
 ) -> None:

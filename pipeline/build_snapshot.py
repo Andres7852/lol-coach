@@ -6,7 +6,9 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import sqlite3
+import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -16,7 +18,12 @@ import yaml
 import zstandard as zstd
 
 from pipeline.aggregate import aggregate_pro_games, aggregate_soloq_records, write_aggregates
-from pipeline.ingest_ddragon import fetch_latest_patch, fetch_static_data, write_static_data
+from pipeline.ingest_ddragon import (
+    fetch_english_champion_names,
+    fetch_latest_patch,
+    fetch_static_data,
+    write_static_data,
+)
 from pipeline.ingest_matches import sample_region_matches
 from pipeline.ingest_pro import fetch_leaguepedia_games, parse_oracles_elixir_csv
 from pipeline.normalize import normalize_patch
@@ -47,10 +54,30 @@ def _load_rolling_cache(cache_path: Path | None) -> list[dict[str, Any]]:
     return records
 
 
+def _patch_sort_key(patch: str) -> tuple[int, int, int, str]:
+    parts = patch.strip().split(".", 1)
+    try:
+        major = int(parts[0])
+    except (ValueError, IndexError):
+        return (0, 0, 0, patch)
+    if len(parts) < 2:
+        return (major, 0, 0, patch)
+    minor_part = parts[1]
+    if minor_part.isdigit():
+        return (major, 1, int(minor_part), patch)
+    match = re.match(r"^S(\d+)$", minor_part, re.IGNORECASE)
+    if match:
+        return (major, 0, int(match.group(1)), patch)
+    return (major, 0, 0, patch)
+
+
 def _save_rolling_cache(
     cache_path: Path, records: list[dict[str, Any]], *, keep_patches: int
 ) -> list[dict[str, Any]]:
-    patches = sorted({str(r["patch"]) for r in records if r.get("patch")})
+    patches = sorted(
+        {str(r["patch"]) for r in records if r.get("patch")},
+        key=_patch_sort_key,
+    )
     keep = set(patches[-keep_patches:]) if keep_patches > 0 else set(patches)
     pruned = [r for r in records if str(r.get("patch")) in keep]
     cache_path.parent.mkdir(parents=True, exist_ok=True)
@@ -62,12 +89,26 @@ def _save_rolling_cache(
     return pruned
 
 
-def _build_champ_name_map(champions: list[dict[str, Any]]) -> dict[str, int]:
+def _build_champ_name_map(
+    champions: list[dict[str, Any]],
+    *,
+    english_names: dict[int, str] | None = None,
+) -> dict[str, int]:
     mapping: dict[str, int] = {}
+    en_lookup = english_names or {}
     for ch in champions:
         cid = int(ch["champ_id"])
-        mapping[str(ch["name"]).lower().strip()] = cid
-        mapping[str(ch["key_name"]).lower().strip()] = cid
+        aliases = [str(ch["name"]), str(ch["key_name"])]
+        if cid in en_lookup:
+            aliases.append(en_lookup[cid])
+        for alias in aliases:
+            cleaned = alias.lower().strip()
+            if not cleaned:
+                continue
+            mapping[cleaned] = cid
+            compact = re.sub(r"[^a-z0-9]", "", cleaned)
+            if compact:
+                mapping[compact] = cid
     return mapping
 
 
@@ -107,6 +148,15 @@ def build_snapshot(
         full_patch = patch_override or fetch_latest_patch(http)
         patch = normalize_patch(full_patch) or full_patch
         static_data = static_data_override or fetch_static_data(http, full_patch, locale=locale)
+        english_names: dict[int, str] = {}
+        if static_data_override is None and locale.lower() != "en_us":
+            try:
+                english_names = fetch_english_champion_names(http, full_patch)
+            except httpx.HTTPError as exc:
+                print(
+                    f"::warning::Failed to fetch en_US champion aliases: {exc}",
+                    file=sys.stderr,
+                )
 
         since_date = (datetime.now(timezone.utc) - timedelta(days=pro_lookback_days)).strftime(
             "%Y-%m-%d"
@@ -116,7 +166,11 @@ def build_snapshot(
         else:
             try:
                 pro_games = fetch_leaguepedia_games(http, pro_leagues, since_date)
-            except httpx.HTTPError:
+            except httpx.HTTPError as exc:
+                print(
+                    f"::warning::Leaguepedia fetch failed, continuing without live pro games: {exc}",
+                    file=sys.stderr,
+                )
                 pro_games = []
             if oracles_csv is not None and oracles_csv.is_file():
                 existing_ids = {g["game_id"] for g in pro_games}
@@ -131,33 +185,36 @@ def build_snapshot(
         riot_key = os.environ.get("RIOT_API_KEY", "").strip()
         if not skip_riot and riot_key:
             seen_ids = {str(r["match_id"]) for r in soloq_records if r.get("match_id")}
-            new_records: list[dict[str, Any]] = []
+            jobs: list[tuple[str, list[str], int]] = [
+                (region, _HIGH_ELO_TIERS, max_matches) for region in global_regions
+            ]
+            jobs.append((local_region, _HIGH_ELO_TIERS, max_matches))
+            if local_tiers:
+                jobs.append((local_region, local_tiers, max_matches))
             with RiotClient(riot_key) as rclient:
-                for region in global_regions:
-                    batch = sample_region_matches(
-                        rclient,
-                        region,
-                        _HIGH_ELO_TIERS,
-                        seen_match_ids=seen_ids,
-                        max_new_matches=max_matches,
-                        min_duration_sec=min_duration,
-                    )
-                    seen_ids.update(str(r["match_id"]) for r in batch)
-                    new_records.extend(batch)
-                local_batch = sample_region_matches(
-                    rclient,
-                    local_region,
-                    _HIGH_ELO_TIERS + local_tiers,
-                    seen_match_ids=seen_ids,
-                    max_new_matches=max_matches,
-                    min_duration_sec=min_duration,
-                )
-                new_records.extend(local_batch)
-            soloq_records.extend(new_records)
-            if cache_path is not None:
-                soloq_records = _save_rolling_cache(
-                    cache_path, soloq_records, keep_patches=keep_patches
-                )
+                for region, tiers, quota in jobs:
+                    try:
+                        batch = sample_region_matches(
+                            rclient,
+                            region,
+                            tiers,
+                            seen_match_ids=seen_ids,
+                            max_new_matches=quota,
+                            min_duration_sec=min_duration,
+                        )
+                    except Exception:
+                        if cache_path is not None and soloq_records:
+                            _save_rolling_cache(
+                                cache_path, soloq_records, keep_patches=keep_patches
+                            )
+                        raise
+                    if batch:
+                        seen_ids.update(str(r["match_id"]) for r in batch)
+                        soloq_records.extend(batch)
+                        if cache_path is not None:
+                            soloq_records = _save_rolling_cache(
+                                cache_path, soloq_records, keep_patches=keep_patches
+                            )
 
     out_dir.mkdir(parents=True, exist_ok=True)
     tmp_db = out_dir / "snapshot.db.tmp"
@@ -175,7 +232,11 @@ def build_snapshot(
             soloq_tables = aggregate_soloq_records(soloq_records)
             write_aggregates(conn, soloq_tables)
             pro_tables = aggregate_pro_games(
-                pro_games, _build_champ_name_map(static_data.get("champions", []))
+                pro_games,
+                _build_champ_name_map(
+                    static_data.get("champions", []),
+                    english_names=english_names,
+                ),
             )
             write_aggregates(conn, pro_tables)
 

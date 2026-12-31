@@ -211,3 +211,96 @@ def test_sample_region_matches_returns_partial_on_rate_limit():
     assert len(records) == 1
     assert records[0]["match_id"] == "KR_1001"
     assert calls >= 1
+
+
+def test_bot_lane_2v2_death_is_not_counted_as_gank():
+    match = _synthetic_match()
+    tl = _synthetic_timeline()
+    # Bot ADC (9) killed by blue ADC (4) + blue Support (5): pure 2v2, not a gank.
+    tl["info"]["frames"][5]["events"] = [
+        {
+            "type": "CHAMPION_KILL",
+            "timestamp": 300_000,
+            "victimId": 9,
+            "killerId": 4,
+            "assistingParticipantIds": [5],
+        }
+    ]
+    record = extract_match_record(match, tl, region="KR", elo_tier="MASTER+")
+    assert record is not None
+    kaisa = next(p for p in record["participants"] if p["participant_id"] == 9)
+    assert kaisa["deaths_pre10"] == 1
+    assert kaisa["gank_deaths_pre10"] == 0
+
+
+def test_purchase_order_handles_undo_and_filters_to_final_completed_items():
+    match = _synthetic_match()
+    tl = _synthetic_timeline()
+    # Starter/potions, an undone buy, then real completed items in final_items ([6655, 3020, 3089]).
+    tl["info"]["frames"][1]["events"] = [
+        {"type": "ITEM_PURCHASED", "timestamp": 10_000, "participantId": 3, "itemId": 1056},
+        {"type": "ITEM_PURCHASED", "timestamp": 11_000, "participantId": 3, "itemId": 2003},
+        {"type": "ITEM_PURCHASED", "timestamp": 12_000, "participantId": 3, "itemId": 3089},
+        {"type": "ITEM_UNDO", "timestamp": 13_000, "participantId": 3, "beforeId": 3089, "afterId": 0},
+    ]
+    tl["info"]["frames"][13]["events"] = [
+        {"type": "ITEM_PURCHASED", "timestamp": 800_000, "participantId": 3, "itemId": 3089},
+    ]
+    record = extract_match_record(match, tl, region="KR", elo_tier="MASTER+")
+    assert record is not None
+    ahri = next(p for p in record["participants"] if p["participant_id"] == 3)
+    assert ahri["purchase_order"] == [6655, 3020, 3089]
+
+
+def test_sample_region_matches_distributes_quota_across_tiers():
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "challengerleagues" in url:
+            return httpx.Response(200, json={"entries": [{"puuid": "c1"}]})
+        if "grandmasterleagues" in url:
+            return httpx.Response(200, json={"entries": [{"puuid": "gm1"}]})
+        if "/by-puuid/c1/ids" in url:
+            return httpx.Response(200, json=["KR_C1", "KR_C2", "KR_C3"])
+        if "/by-puuid/gm1/ids" in url:
+            return httpx.Response(200, json=["KR_GM1", "KR_GM2"])
+        if "/matches/KR_" in url and not url.endswith("/timeline"):
+            mid = url.rsplit("/", 1)[-1]
+            m = _synthetic_match()
+            m["metadata"]["matchId"] = mid
+            return httpx.Response(200, json=m)
+        if url.endswith("/timeline"):
+            return httpx.Response(200, json=_synthetic_timeline())
+        return httpx.Response(404)
+
+    with RiotClient(
+        "RGAPI-test",
+        transport=httpx.MockTransport(handler),
+        sleep_fn=lambda _: None,
+    ) as client:
+        records = sample_region_matches(
+            client,
+            "KR",
+            ["CHALLENGER", "GRANDMASTER"],
+            seen_match_ids=set(),
+            max_new_matches=2,
+        )
+
+    assert {r["match_id"] for r in records} == {"KR_C1", "KR_GM1"}
+
+
+def test_sample_region_matches_propagates_auth_error():
+    import pytest
+    from pipeline.riot_client import RiotAuthError
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(401, text="expired")
+
+    with RiotClient(
+        "RGAPI-expired",
+        transport=httpx.MockTransport(handler),
+        sleep_fn=lambda _: None,
+    ) as client:
+        with pytest.raises(RiotAuthError):
+            sample_region_matches(
+                client, "KR", ["CHALLENGER"], seen_match_ids=set(), max_new_matches=5
+            )

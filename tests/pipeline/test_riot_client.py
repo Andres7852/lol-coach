@@ -131,3 +131,32 @@ def test_sliding_window_throttles_burst():
 
     assert len(sleeps) == 1
     assert sleeps[0] > 0
+
+
+def test_raises_auth_error_on_401_and_403():
+    from pipeline.riot_client import RiotAuthError
+
+    for status in (401, 403):
+        def handler(_: httpx.Request, s: int = status) -> httpx.Response:
+            return httpx.Response(s, text="bad key")
+
+        with RiotClient(
+            "RGAPI-bad",
+            transport=httpx.MockTransport(handler),
+            sleep_fn=lambda _: None,
+        ) as client:
+            with pytest.raises(RiotAuthError):
+                client.get_json("https://americas.api.riotgames.com/test")
+
+
+def test_invalid_json_200_raises_riot_client_error():
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text="<html>not json</html>")
+
+    with RiotClient(
+        "RGAPI-test",
+        transport=httpx.MockTransport(handler),
+        sleep_fn=lambda _: None,
+    ) as client:
+        with pytest.raises(RiotClientError, match="Invalid JSON"):
+            client.get_json("https://americas.api.riotgames.com/test")
