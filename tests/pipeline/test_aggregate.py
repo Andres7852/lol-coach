@@ -1,0 +1,171 @@
+import json
+
+from pipeline.aggregate import aggregate_pro_games, aggregate_soloq_records
+
+
+def _record(match_id: str, region: str, elo_tier: str, *, cs10: int | None = 80) -> dict:
+    runes = {
+        "primary_style": 8100,
+        "primary_perks": [8112, 8126, 8138, 8106],
+        "secondary_style": 8200,
+        "secondary_perks": [8226, 8237],
+        "stat_perks": [5008, 5008, 5001],
+    }
+
+    def p(team_id: int, cid: int, role: str, win: bool, items: list[int], gd10: int | None):
+        return {
+            "team_id": team_id,
+            "champ_id": cid,
+            "role": role,
+            "win": win,
+            "cs_per_min": 7.5,
+            "vision_per_min": 1.1,
+            "kp": 0.55,
+            "dmg_share": 0.25,
+            "spells": [4, 14],
+            "final_items": items,
+            "runes": runes,
+            "cs10": cs10,
+            "gd10": gd10,
+            "csd10": 10 if gd10 is not None else None,
+            "gd14": gd10,
+            "deaths_pre10": 0 if cs10 is not None else None,
+            "gank_deaths_pre10": 0 if cs10 is not None else None,
+            "obj_participations": 1 if cs10 is not None else None,
+            "purchase_order": items[:2],
+        }
+
+    return {
+        "match_id": match_id,
+        "patch": "16.1",
+        "region": region,
+        "elo_tier": elo_tier,
+        "bans": [777],
+        "participants": [
+            p(100, 266, "TOP", True, [6692, 3071], 300 if cs10 is not None else None),
+            p(100, 254, "JUNGLE", True, [6692, 3071], 100 if cs10 is not None else None),
+            p(100, 103, "MIDDLE", True, [6655, 3020, 3089], 400 if cs10 is not None else None),
+            p(100, 222, "BOTTOM", True, [3031, 3085], 200 if cs10 is not None else None),
+            p(100, 111, "UTILITY", True, [3190, 3109], 0 if cs10 is not None else None),
+            p(200, 897, "TOP", False, [6665], -300 if cs10 is not None else None),
+            p(200, 113, "JUNGLE", False, [6665], -100 if cs10 is not None else None),
+            p(200, 61, "MIDDLE", False, [6655, 3020], -400 if cs10 is not None else None),
+            p(200, 145, "BOTTOM", False, [3031], -200 if cs10 is not None else None),
+            p(200, 526, "UTILITY", False, [3190], 0 if cs10 is not None else None),
+        ],
+    }
+
+
+def test_aggregate_soloq_computes_matchups_synergies_and_benchmarks():
+    records = [
+        _record("KR_1", "KR", "MASTER+", cs10=80),
+        _record("EUW_1", "EUW1", "MASTER+", cs10=90),
+        _record("LA1_1", "LA1", "GOLD", cs10=60),
+    ]
+    tables = aggregate_soloq_records(records)
+
+    ahri_global = next(
+        r
+        for r in tables["champion_role_stats"]
+        if r["region_group"] == "GLOBAL_HIGH" and r["champ_id"] == 103
+    )
+    assert ahri_global["games"] == 2
+    assert ahri_global["wins"] == 2
+
+    matchup = next(
+        r
+        for r in tables["matchup_stats"]
+        if r["region_group"] == "GLOBAL_HIGH"
+        and r["champ_id"] == 103
+        and r["enemy_champ_id"] == 61
+    )
+    assert matchup["games"] == 2
+    assert matchup["avg_gd10"] == 400.0
+    assert matchup["avg_csd10"] == 10.0
+
+    # Canonical ordering for synergies: champ_a < champ_b
+    assert all(r["champ_a"] < r["champ_b"] for r in tables["synergy_stats"])
+
+    # Separate benchmarks for GLOBAL_HIGH MASTER+ vs LA1 GOLD
+    bm_global = next(
+        r
+        for r in tables["role_benchmarks"]
+        if r["region_group"] == "GLOBAL_HIGH"
+        and r["role"] == "MIDDLE"
+        and r["champ_id"] == 0
+        and r["metric"] == "cs10"
+    )
+    bm_la1 = next(
+        r
+        for r in tables["role_benchmarks"]
+        if r["region_group"] == "LA1"
+        and r["elo_tier"] == "GOLD"
+        and r["role"] == "MIDDLE"
+        and r["champ_id"] == 0
+        and r["metric"] == "cs10"
+    )
+    assert bm_global["p50"] == 85.0
+    assert bm_la1["p50"] == 60.0
+
+
+def test_aggregate_soloq_skips_null_timeline_metrics_in_averages():
+    records = [
+        _record("KR_1", "KR", "MASTER+", cs10=90),
+        _record("KR_2", "KR", "MASTER+", cs10=None),
+    ]
+    tables = aggregate_soloq_records(records)
+    bm = next(
+        r
+        for r in tables["role_benchmarks"]
+        if r["region_group"] == "GLOBAL_HIGH"
+        and r["role"] == "MIDDLE"
+        and r["champ_id"] == 103
+        and r["metric"] == "cs10"
+    )
+    assert bm["samples"] == 1
+    assert bm["p50"] == 90.0
+
+
+def test_recommended_builds_groups_rune_pages_and_items_by_frequency():
+    tables = aggregate_soloq_records([_record("KR_1", "KR", "MASTER+"), _record("KR_2", "KR", "MASTER+")])
+    build = next(
+        r
+        for r in tables["recommended_builds"]
+        if r["region_group"] == "GLOBAL_HIGH" and r["champ_id"] == 103 and r["enemy_champ_id"] == 0
+    )
+    assert build["games"] == 2
+    core_items = json.loads(build["core_items_json"])
+    assert core_items[0]["items"] == [6655, 3020]
+
+
+def test_aggregate_pro_games_maps_champion_names_and_skips_unknowns():
+    games = [
+        {
+            "game_id": "G1",
+            "patch": "16.1",
+            "league": "LCK",
+            "date": "2026-12-10",
+            "winning_side": 1,
+            "blue_picks": ["K'Sante", "Vi", "Azir", "UnknownChamp", "Rell"],
+            "red_picks": ["Aatrox", "Sejuani", "Orianna", "Kai'Sa", "Nautilus"],
+            "blue_bans": ["Yone"],
+            "red_bans": [],
+        }
+    ]
+    name_map = {
+        "k'sante": 897,
+        "vi": 254,
+        "azir": 268,
+        "rell": 526,
+        "aatrox": 266,
+        "sejuani": 113,
+        "orianna": 61,
+        "kai'sa": 145,
+        "nautilus": 111,
+        "yone": 777,
+    }
+    tables = aggregate_pro_games(games, name_map)
+    assert all(r["source"] == "pro" for r in tables["champion_role_stats"])
+    assert any(r["champ_id"] == 268 and r["wins"] == 1 for r in tables["champion_role_stats"])
+    assert any(r["champ_id"] == 777 and r["bans"] == 1 for r in tables["champion_role_stats"])
+    assert not any(r["champ_id"] == 145 and r["role"] == "BOTTOM" and r["games"] > 1 for r in tables["champion_role_stats"])
