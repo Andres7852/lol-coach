@@ -11,7 +11,9 @@ pub mod sync_service;
 pub mod team_optimizer;
 pub mod user_db;
 
-use crate::account_link::{resolve_active_account, ActiveAccountState, SavedAccountRef};
+use crate::account_link::{
+    is_raw_lcu_uuid, resolve_active_account, ActiveAccountState, SavedAccountRef,
+};
 use crate::build_engine::{recommend_build, DynamicBuildRecommendation};
 use crate::draft_engine::{recommend_draft, DraftCandidate, DraftInput, ScoringWeights};
 use crate::gemini_client::generate_coaching_text;
@@ -92,19 +94,48 @@ async fn probe_lcu_summoner() -> Option<(LcuSummoner, GameflowPhase)> {
     Some((summoner, phase))
 }
 
+async fn ensure_api_encrypted_puuid(
+    state: &AppState,
+    riot: &RiotApiClient,
+    region: &str,
+    riot_id: &str,
+    candidate_puuid: Option<&str>,
+    force_refresh: bool,
+) -> Result<String, String> {
+    if !force_refresh {
+        if let Some(p) = candidate_puuid {
+            if !p.is_empty() && !is_raw_lcu_uuid(p) {
+                return Ok(p.to_string());
+            }
+        }
+    }
+    let account = riot
+        .account_by_riot_id(region, riot_id)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("No se encontró el Riot ID '{riot_id}' en Riot API."))?;
+    let canonical_id = format!("{}#{}", account.game_name, account.tag_line);
+    {
+        let conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let mut settings = load_settings(&conn).map_err(|e| e.to_string())?;
+        settings.saved_riot_id = Some(canonical_id);
+        settings.saved_puuid = Some(account.puuid.clone());
+        settings.onboarding_done = true;
+        save_settings(&conn, &settings).map_err(|e| e.to_string())?;
+    }
+    Ok(account.puuid)
+}
+
 #[tauri::command]
 async fn get_bootstrap(state: State<'_, AppState>) -> Result<BootstrapPayload, String> {
     let (settings, saved_ref) = {
         let conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
         let s = load_settings(&conn).map_err(|e| e.to_string())?;
-        let r = match (&s.saved_puuid, &s.saved_riot_id) {
-            (Some(p), Some(rid)) => Some(SavedAccountRef {
-                puuid: p.clone(),
-                riot_id: rid.clone(),
-                region: s.region.clone(),
-            }),
-            _ => None,
-        };
+        let r = s.saved_riot_id.as_ref().map(|rid| SavedAccountRef {
+            puuid: s.saved_puuid.clone().unwrap_or_default(),
+            riot_id: rid.clone(),
+            region: s.region.clone(),
+        });
         (s, r)
     };
 
@@ -249,18 +280,37 @@ async fn accept_lcu_account(state: State<'_, AppState>, region: String) -> Resul
         .await
         .ok_or_else(|| "Abre el cliente de League of Legends primero.".to_string())?;
     let canonical_id = live.riot_id();
+
+    // Resolve the Riot-API-encrypted PUUID immediately when a Riot key is present;
+    // never persist a raw LCU UUID as saved_puuid because Match-V5/League-V4 reject it.
+    let api_puuid = match state.secrets.get_secret(KEY_RIOT_API).ok().flatten() {
+        Some(key) => {
+            if let Ok(client) = RiotApiClient::new(key, state.external_http.clone()) {
+                client
+                    .account_by_riot_id(&region, &canonical_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|acc| acc.puuid)
+            } else {
+                None
+            }
+        }
+        None => None,
+    };
+
     {
         let conn = state.db.lock().map_err(|_| "DB lock poisoned".to_string())?;
         let mut settings = load_settings(&conn).map_err(|e| e.to_string())?;
         settings.region = region.to_ascii_uppercase();
-        settings.saved_riot_id = Some(canonical_id);
-        settings.saved_puuid = Some(live.puuid.clone());
+        settings.saved_riot_id = Some(canonical_id.clone());
+        settings.saved_puuid = api_puuid.clone();
         settings.onboarding_done = true;
         save_settings(&conn, &settings).map_err(|e| e.to_string())?;
     }
     Ok(ActiveAccountState::VerifiedLcu {
-        puuid: live.puuid.clone(),
-        riot_id: live.riot_id(),
+        puuid: api_puuid.unwrap_or_else(|| live.puuid.clone()),
+        riot_id: canonical_id,
         profile_icon_id: live.profile_icon_id,
         summoner_level: live.summoner_level,
     })
@@ -284,26 +334,23 @@ async fn sync_active_history(
     };
 
     let lcu = probe_lcu_summoner().await.map(|(s, _)| s);
-    let saved = match (&settings.saved_puuid, &settings.saved_riot_id) {
-        (Some(p), Some(r)) => Some(SavedAccountRef {
-            puuid: p.clone(),
-            riot_id: r.clone(),
-            region: settings.region.clone(),
-        }),
-        _ => None,
-    };
-    let (puuid, riot_id, source, icon_id, level) = match resolve_active_account(lcu, saved) {
+    let saved = settings.saved_riot_id.as_ref().map(|r| SavedAccountRef {
+        puuid: settings.saved_puuid.clone().unwrap_or_default(),
+        riot_id: r.clone(),
+        region: settings.region.clone(),
+    });
+    let (candidate_puuid, riot_id, source, icon_id, level) = match resolve_active_account(lcu, saved) {
         ActiveAccountState::VerifiedLcu {
             puuid,
             riot_id,
             profile_icon_id,
             summoner_level,
-        } => (puuid, riot_id, "lcu".to_string(), profile_icon_id, summoner_level),
+        } => (Some(puuid), riot_id, "lcu".to_string(), profile_icon_id, summoner_level),
         ActiveAccountState::LinkedRiotId { puuid, riot_id, .. } => {
-            (puuid, riot_id, "riot_id".to_string(), 0, 0)
+            (Some(puuid), riot_id, "riot_id".to_string(), 0, 0)
         }
         ActiveAccountState::Mismatch { saved, .. } => {
-            (saved.puuid, saved.riot_id, "riot_id".to_string(), 0, 0)
+            (Some(saved.puuid), saved.riot_id, "riot_id".to_string(), 0, 0)
         }
         ActiveAccountState::Unlinked => {
             return Err("Vincula tu cuenta por Cliente LoL o Riot ID primero.".to_string());
@@ -312,14 +359,24 @@ async fn sync_active_history(
 
     let riot = RiotApiClient::new(riot_key, state.external_http.clone())
         .map_err(|e| e.to_string())?;
+    let mut api_puuid = ensure_api_encrypted_puuid(
+        &state,
+        &riot,
+        &settings.region,
+        &riot_id,
+        candidate_puuid.as_deref(),
+        false,
+    )
+    .await?;
+
     let offset = start.unwrap_or(0);
     let batch = count.unwrap_or(DEFAULT_INITIAL_MATCH_COUNT);
     let tl_depth = if offset == 0 { DEFAULT_EAGER_TIMELINE_COUNT } else { 0 };
 
-    sync_profile_and_matches(
+    let result = sync_profile_and_matches(
         &state.db,
         &riot,
-        &puuid,
+        &api_puuid,
         &riot_id,
         &settings.region,
         &source,
@@ -339,8 +396,50 @@ async fn sync_active_history(
             );
         },
     )
-    .await
-    .map_err(|e| e.to_string())
+    .await;
+
+    // If the user rotated their Riot API key, the cached encrypted PUUID fails to decrypt (HTTP 400).
+    // Automatically re-resolve via account-v1 once and retry seamlessly.
+    match result {
+        Ok(summary) => Ok(summary),
+        Err(e) if e.to_string().contains("Exception decrypting") => {
+            api_puuid = ensure_api_encrypted_puuid(
+                &state,
+                &riot,
+                &settings.region,
+                &riot_id,
+                None,
+                true,
+            )
+            .await?;
+            sync_profile_and_matches(
+                &state.db,
+                &riot,
+                &api_puuid,
+                &riot_id,
+                &settings.region,
+                &source,
+                icon_id,
+                level,
+                offset,
+                batch,
+                tl_depth,
+                |current, total, match_id| {
+                    let _ = app.emit(
+                        "sync-progress",
+                        SyncProgressEvent {
+                            current,
+                            total,
+                            match_id: match_id.to_string(),
+                        },
+                    );
+                },
+            )
+            .await
+            .map_err(|err| err.to_string())
+        }
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 #[tauri::command]
