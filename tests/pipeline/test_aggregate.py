@@ -174,6 +174,31 @@ def test_recommended_builds_tracks_mixed_wins_and_tiebreaks_by_wins():
     assert cores[1]["wins"] == 0
 
 
+def test_aggregate_filters_consumables_and_starters_when_item_gold_provided():
+    rec = _record("KR_1", "KR", "MASTER+")
+    lee = next(p for p in rec["participants"] if p["champ_id"] == 254)
+    # Control Ward (2055), Doran's Blade (1055), Long Sword (1036), Eclipse (6692), Black Cleaver (3071), Sundered Sky (6610), Sterak (3053)
+    lee["purchase_order"] = [2055, 1055, 1036, 6692, 3071, 6610, 3053]
+    lee["final_items"] = [2055, 1055, 1036, 6692, 3071, 6610, 3053]
+    item_gold = {
+        2055: 75,
+        1055: 450,
+        1036: 350,
+        6692: 2900,
+        3071: 3000,
+        6610: 3100,
+        3053: 3200,
+    }
+    tables = aggregate_soloq_records([rec], item_gold=item_gold)
+    build = next(
+        r
+        for r in tables["recommended_builds"]
+        if r["region_group"] == "GLOBAL_HIGH" and r["champ_id"] == 254 and r["enemy_champ_id"] == 0
+    )
+    assert json.loads(build["core_items_json"])[0]["items"] == [6692, 3071, 6610]
+    assert json.loads(build["situational_items_json"])[0]["items"] == [3053]
+
+
 def test_situational_items_uses_purchase_order_not_inventory_slots():
     rec = _record("KR_1", "KR", "MASTER+")
     ahri = next(p for p in rec["participants"] if p["champ_id"] == 103)

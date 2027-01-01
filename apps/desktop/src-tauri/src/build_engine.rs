@@ -292,6 +292,34 @@ fn empirical_wpa(baseline_wr: f64, games: i64, wins: Option<i64>) -> (f64, f64) 
     (wr_pct, delta)
 }
 
+const MIN_COMPLETED_ITEM_GOLD: i64 = 900;
+
+fn load_item_gold_map(conn: &Connection) -> std::collections::HashMap<i64, i64> {
+    let mut map = std::collections::HashMap::new();
+    let Ok(mut stmt) = conn.prepare("SELECT item_id, total_gold FROM items") else {
+        return map;
+    };
+    if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))) {
+        for (id, gold) in rows.flatten() {
+            map.insert(id, gold);
+        }
+    }
+    map
+}
+
+fn filter_completed_items(
+    ids: &[i64],
+    item_gold: &std::collections::HashMap<i64, i64>,
+) -> Vec<i64> {
+    if item_gold.is_empty() {
+        return ids.to_vec();
+    }
+    ids.iter()
+        .copied()
+        .filter(|id| item_gold.get(id).copied().unwrap_or(0) >= MIN_COMPLETED_ITEM_GOLD)
+        .collect()
+}
+
 fn build_options_from_row(
     conn: &Connection,
     role: &str,
@@ -355,6 +383,7 @@ fn build_options_from_row(
     };
 
     let baseline_wr = winrate;
+    let item_gold = load_item_gold_map(conn);
 
     // Pick up to 3 distinct slots: index 0 stays most popular (Meta);
     // for slot 1+, prefer the highest empirical-WPA remaining variant when `wins` exists.
@@ -397,19 +426,37 @@ fn build_options_from_row(
             .map(|v| v.ids.clone())
             .unwrap_or_default();
 
-        // Combine empirical core + situational items for a richer 5-6 item "Item Build" block.
-        let mut full_item_build = core_items.clone();
-        for &iid in &raw_sit {
+        // Filter out consumables, wards, starters, and cheap components (total_gold < 900)
+        // so "Item Build" stays clean with completed boots/legendaries like iTero.
+        let clean_core = filter_completed_items(&core_items, &item_gold);
+        let clean_sit = filter_completed_items(&raw_sit, &item_gold);
+
+        let mut full_item_build = Vec::new();
+        for iid in clean_core.into_iter().chain(clean_sit.iter().copied()) {
             if !full_item_build.contains(&iid) && full_item_build.len() < 6 {
                 full_item_build.push(iid);
             }
         }
+        // Pull extra completed items from other empirical variants if this slot came up short.
+        if full_item_build.len() < 4 && !item_gold.is_empty() {
+            for v in core_list.iter().chain(sit_list.iter()) {
+                for iid in filter_completed_items(&v.ids, &item_gold) {
+                    if !full_item_build.contains(&iid) && full_item_build.len() < 6 {
+                        full_item_build.push(iid);
+                    }
+                }
+            }
+        }
+        if full_item_build.is_empty() {
+            full_item_build = core_items.clone();
+        }
+        let sit_for_alt = if clean_sit.is_empty() { raw_sit.as_slice() } else { clean_sit.as_slice() };
 
         let alternate_items = build_counter_alternate_items(
             conn,
             my_profile,
             enemy_team_ids,
-            &raw_sit,
+            sit_for_alt,
             &full_item_build,
         );
 
@@ -768,5 +815,49 @@ mod tests {
         // and uses the neutral label rather than "Mayor Impacto (WPA)".
         assert!(rec.options[1].wpa_delta < 0.0);
         assert_eq!(rec.options[1].archetype, "flex");
+    }
+
+    #[test]
+    fn filters_wards_starters_and_components_from_item_build_block() {
+        let conn = Connection::open_in_memory().expect("open");
+        conn.execute_batch(
+            r#"
+            CREATE TABLE champions (
+                champ_id INTEGER PRIMARY KEY, key_name TEXT, name TEXT, title TEXT,
+                tags_json TEXT, damage_hint TEXT, attack_stat INTEGER, magic_stat INTEGER,
+                defense_stat INTEGER, icon_url TEXT
+            );
+            CREATE TABLE items (
+                item_id INTEGER PRIMARY KEY, name TEXT, total_gold INTEGER,
+                tags_json TEXT, stats_json TEXT, purchasable INTEGER
+            );
+            CREATE TABLE recommended_builds (
+                patch TEXT, region_group TEXT, champ_id INTEGER, role TEXT, enemy_champ_id INTEGER,
+                rune_pages_json TEXT, spells_json TEXT, core_items_json TEXT,
+                situational_items_json TEXT, games INTEGER, wins INTEGER
+            );
+            INSERT INTO champions VALUES (64,'LeeSin','Lee Sin','','["Fighter"]','AD',8,2,6,'');
+            INSERT INTO items VALUES (2055,'Control Ward',75,'[]','{}',1);
+            INSERT INTO items VALUES (1055,'Doran''s Blade',450,'[]','{}',1);
+            INSERT INTO items VALUES (6692,'Eclipse',2900,'[]','{}',1);
+            INSERT INTO items VALUES (3071,'Black Cleaver',3000,'[]','{}',1);
+            INSERT INTO items VALUES (3047,'Plated Steelcaps',1200,'[]','{}',1);
+            INSERT INTO items VALUES (3053,'Sterak''s Gage',3200,'[]','{}',1);
+            INSERT INTO recommended_builds VALUES (
+                '16.24','GLOBAL_HIGH',64,'JUNGLE',0,
+                '[{"runes":{"primary_style":8000,"secondary_style":8300,"primary_perks":[8010,9111,9104,8017],"secondary_perks":[8304,8347],"stat_perks":[5005,5008,5011]},"games":24,"wins":12}]',
+                '[{"spells":[4,11],"games":24,"wins":12}]',
+                '[{"items":[2055,1055,6692],"games":20,"wins":10}]',
+                '[{"items":[3071,3047,3053],"games":10,"wins":6}]',
+                24,12
+            );
+            "#,
+        )
+        .expect("seed");
+
+        let rec = recommend_build(&conn, "16.24", 64, "JUNGLE", None, &[], 15).expect("build");
+        assert!(!rec.options[0].core_items.contains(&2055));
+        assert!(!rec.options[0].core_items.contains(&1055));
+        assert_eq!(rec.options[0].core_items, vec![6692, 3071, 3047, 3053]);
     }
 }

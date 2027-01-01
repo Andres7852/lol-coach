@@ -229,7 +229,12 @@ def build_snapshot(
         try:
             init_snapshot_db(conn)
             write_static_data(conn, static_data)
-            soloq_tables = aggregate_soloq_records(soloq_records)
+            item_gold = {
+                int(it["item_id"]): int(it.get("total_gold", 0))
+                for it in static_data.get("items", [])
+                if "item_id" in it
+            }
+            soloq_tables = aggregate_soloq_records(soloq_records, item_gold=item_gold or None)
             write_aggregates(conn, soloq_tables)
             pro_tables = aggregate_pro_games(
                 pro_games,

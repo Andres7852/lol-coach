@@ -72,7 +72,23 @@ def _record_variant(variants: dict[str, list[int]], sig: str, win: int) -> None:
         entry[1] += win
 
 
-def aggregate_soloq_records(records: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+_MIN_COMPLETED_ITEM_GOLD = 900
+
+
+def _filter_completed_items(
+    items: list[int], item_gold: dict[int, int] | None
+) -> list[int]:
+    if not item_gold:
+        return items
+    completed = [int(i) for i in items if item_gold.get(int(i), 0) >= _MIN_COMPLETED_ITEM_GOLD]
+    return completed
+
+
+def aggregate_soloq_records(
+    records: list[dict[str, Any]],
+    *,
+    item_gold: dict[int, int] | None = None,
+) -> dict[str, list[dict[str, Any]]]:
     """Aggregate extracted Match-V5 records into snapshot table rows."""
     champ_stats: dict[tuple[str, str, str, str, int], dict[str, int]] = defaultdict(
         lambda: {"games": 0, "wins": 0, "picks": 0, "bans": 0}
@@ -152,13 +168,10 @@ def aggregate_soloq_records(records: list[dict[str, Any]]) -> dict[str, list[dic
             rune_sig = json.dumps({"runes": p.get("runes") or {}}, sort_keys=True)
             spell_sig = json.dumps({"spells": p.get("spells") or []}, sort_keys=True)
             purchase_order = p.get("purchase_order") or []
-            core_source = purchase_order or p.get("final_items") or []
+            raw_source = purchase_order or p.get("final_items") or []
+            core_source = _filter_completed_items(raw_source, item_gold)
             core_sig = json.dumps({"items": core_source[:3]}, sort_keys=True)
-            sit_source = (
-                purchase_order[3:6]
-                if len(purchase_order) > 3
-                else (p.get("final_items") or [])[3:6]
-            )
+            sit_source = core_source[3:6] if len(core_source) > 3 else []
             sit_sig = json.dumps({"items": sit_source}, sort_keys=True) if sit_source else None
 
             for bkey in targets:
