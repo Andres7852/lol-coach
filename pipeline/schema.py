@@ -135,6 +135,17 @@ CREATE TABLE IF NOT EXISTS role_benchmarks (
     PRIMARY KEY (patch, region_group, role, elo_tier, champ_id, metric)
 );
 
+CREATE TABLE IF NOT EXISTS champion_skill_orders (
+    patch TEXT NOT NULL,
+    region_group TEXT NOT NULL,
+    champ_id INTEGER NOT NULL,
+    role TEXT NOT NULL,
+    skill_order TEXT NOT NULL,
+    games INTEGER NOT NULL,
+    wins INTEGER NOT NULL,
+    PRIMARY KEY (patch, region_group, champ_id, role, skill_order)
+);
+
 CREATE INDEX IF NOT EXISTS idx_champ_role_lookup
     ON champion_role_stats (champ_id, role, source);
 CREATE INDEX IF NOT EXISTS idx_champ_role_slice

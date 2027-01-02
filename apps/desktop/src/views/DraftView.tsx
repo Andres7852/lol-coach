@@ -21,6 +21,7 @@ import { formatRole } from "../lib/format";
 import { describeStatShard, RUNE_TREE_NAMES } from "../lib/runes";
 import { resolveChampion, type ChampionIndex } from "../lib/champions";
 import { ChampionAvatar } from "../components/ChampionAvatar";
+import { AiCoachCard } from "../components/AiCoachCard";
 
 interface DraftViewProps {
   mode: "live" | "simulator";
@@ -799,12 +800,12 @@ export function DraftView({
       )}
 
       {aiNote && (
-        <section className="panel view-enter">
-          <div className="panel-header">
-            <h3>Explicación IA (Gemini)</h3>
-          </div>
-          <p style={{ whiteSpace: "pre-line", margin: 0 }}>{aiNote}</p>
-        </section>
+        <AiCoachCard
+          title="Briefing de Draft · Coach IA"
+          subtitle="Gemini · Basado en KR/EUW/NA Master+, Pro y tu maestría"
+          content={aiNote}
+          onClose={() => setAiNote(null)}
+        />
       )}
 
       {/* 3 Top Build & Rune Options with Item/Rune/Spell Icons + 1-Click Full Import */}
@@ -846,6 +847,42 @@ export function DraftView({
             </div>
           )}
 
+          {/* iTero-style Pre-Game Matchup Gameplan & Skill Order Cheatsheet */}
+          <div className="gameplan-grid">
+            <div className="gameplan-card">
+              <h5>Plan de Partida</h5>
+              <p>
+                {selectedBuild.enemy_champ_id > 0
+                  ? `Vs ${resolveChamp(selectedBuild.enemy_champ_id)?.name ?? "tu rival de línea"}: juega con las runas/ítems de la opción #1 (${selectedBuild.winrate}% WR en ${selectedBuild.games}p).`
+                  : `Meta ${formatRole(selectedBuild.role)}: prioriza consistencia en fase de líneas (${selectedBuild.winrate}% WR en ${selectedBuild.games}p).`}
+              </p>
+            </div>
+            <div className="gameplan-card">
+              <h5>Orden de Habilidades</h5>
+              <p>
+                {selectedBuild.options[0]?.skill_order ? (
+                  <span className="skill-order-badge mono">
+                    MAX {selectedBuild.options[0].skill_order}
+                  </span>
+                ) : (
+                  "Se llenará automáticamente con el próximo snapshot horario (SKILL_LEVEL_UP)."
+                )}
+              </p>
+            </div>
+            <div className="gameplan-card">
+              <h5>Amenaza Principal</h5>
+              <p>
+                {insights && insights.enemy_profile.ap >= 3
+                  ? "Composición rival muy AP — prioriza MR temprana y escudo mágico."
+                  : insights && insights.enemy_profile.ad >= 3
+                    ? "Composición rival muy AD — prioriza armadura/Tabis."
+                    : insights && insights.enemy_profile.frontline >= 2
+                      ? "Mucha frontline rival — prepara penetración porcentual."
+                      : "Composición equilibrada — sigue el Item Build estándar."}
+              </p>
+            </div>
+          </div>
+
           <div className="build-options-grid">
             {selectedBuild.options.map((opt) => (
               <article key={opt.option_index} className="build-option-card">
@@ -855,6 +892,11 @@ export function DraftView({
                       OPCIÓN #{opt.option_index} · {opt.games}p
                     </span>
                     <h4 style={{ marginTop: 2 }}>{opt.label}</h4>
+                    {opt.skill_order && (
+                      <span className="skill-order-badge mono" style={{ marginTop: 4 }}>
+                        MAX {opt.skill_order}
+                      </span>
+                    )}
                   </div>
                   <div style={{ textAlign: "right" }}>
                     <span className="mono" style={{ color: "var(--live)", fontWeight: 700, display: "block" }}>

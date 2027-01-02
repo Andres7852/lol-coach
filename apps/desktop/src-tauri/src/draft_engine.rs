@@ -209,10 +209,11 @@ pub fn recommend_draft(conn: &Connection, input: &DraftInput) -> Vec<DraftCandid
         .filter_map(|(cid, _)| champs.get(cid))
         .collect();
 
-    // Load candidate pool stats for the target role (SoloQ high-Elo KR/EUW1 + LA1 + Pro).
-    // Prefer GLOBAL_HIGH (KR/EUW1 Master+) and Pro for meta strength; keep LA1 only when global sample is absent.
+    // Load candidate pool stats for the target role (SoloQ high-Elo KR/EUW1/NA1 + LA1 + Pro).
+    // Prefer GLOBAL_HIGH (KR/EUW1/NA1 Master+) and Pro for meta strength; keep LA1 only when global sample is absent.
     let mut role_stats: HashMap<i64, (i64, i64, i64, i64)> = HashMap::new(); // (sq_g, sq_w, pro_g, pro_w)
     let mut global_seen: HashSet<i64> = HashSet::new();
+    let mut total_role_games = 0i64;
     if let Ok(mut stmt) = conn.prepare(
         "SELECT champ_id, source, region_group, SUM(games), SUM(wins)
          FROM champion_role_stats
@@ -230,6 +231,10 @@ pub fn recommend_draft(conn: &Connection, input: &DraftInput) -> Vec<DraftCandid
             ))
         }) {
             for (cid, src, rgroup, g, w) in rows.flatten() {
+                if g <= 0 {
+                    continue;
+                }
+                total_role_games += g;
                 if src == "pro" {
                     let entry = role_stats.entry(cid).or_insert((0, 0, 0, 0));
                     entry.2 += g;
@@ -248,8 +253,14 @@ pub fn recommend_draft(conn: &Connection, input: &DraftInput) -> Vec<DraftCandid
         }
     }
 
-    // Do not dump unrelated high-mastery off-role champions into the target role list.
-    // Only keep personal mastery champions that already appeared at least once in this role.
+    // Filter out tiny-sample off-meta/cheese picks (e.g. 1-2 game Jhin/Fiora jungle)
+    // once the snapshot has a meaningful pool, unless the user genuinely mains them.
+    let min_role_games = if total_role_games >= 150 {
+        ((total_role_games as f64) * 0.006).round().clamp(5.0, 18.0) as i64
+    } else {
+        1
+    };
+
     let m = input.weights.pseudo_count_m.max(1.0);
     let mut candidates = Vec::new();
 
@@ -260,6 +271,19 @@ pub fn recommend_draft(conn: &Connection, input: &DraftInput) -> Vec<DraftCandid
         let Some(info) = champs.get(&cid) else {
             continue;
         };
+        let is_user_main = input
+            .personal_mastery
+            .get(&cid)
+            .map(|&(_, pts, _)| pts >= 25_000)
+            .unwrap_or(false)
+            || input
+                .personal_wr
+                .get(&cid)
+                .map(|&(pg, _)| pg >= 5)
+                .unwrap_or(false);
+        if (sq_g + pro_g) < min_role_games && !is_user_main {
+            continue;
+        }
 
         let mut sources = Vec::new();
         if sq_g > 0 {
@@ -279,10 +303,12 @@ pub fn recommend_draft(conn: &Connection, input: &DraftInput) -> Vec<DraftCandid
         } else {
             pro_wr
         };
-        let presence_bonus = ((sq_g + pro_g) as f64 / 20.0).clamp(0.0, 1.0) * 10.0;
+        // Logarithmic presence bonus rewards proven meta staples (50-200+ games) over low-sample flukes.
+        let total_champ_games = (sq_g + pro_g) as f64;
+        let presence_bonus = ((1.0 + total_champ_games).ln() / (1.0 + 180.0f64).ln()).clamp(0.0, 1.0) * 14.0;
         let meta_score = (wr_to_score(blended_meta_wr) + presence_bonus).clamp(0.0, 100.0);
 
-        // Counter score against revealed enemies (higher weight on same-role lane opponent).
+        // Counter score against revealed enemies (includes both current-patch SoloQ and Pro matchups).
         let mut counter_num = 0.0;
         let mut counter_den = 0.0;
         let mut matchup_games = 0i64;
@@ -293,7 +319,7 @@ pub fn recommend_draft(conn: &Connection, input: &DraftInput) -> Vec<DraftCandid
             let (g, w) = query_wr(
                 conn,
                 "SELECT SUM(games), SUM(wins) FROM matchup_stats
-                 WHERE patch = ?1 AND champ_id = ?2 AND role = ?3 AND enemy_champ_id = ?4",
+                 WHERE (patch = ?1 OR source = 'pro') AND champ_id = ?2 AND role = ?3 AND enemy_champ_id = ?4",
                 &input.patch,
                 cid,
                 &input.target_role,
@@ -315,7 +341,7 @@ pub fn recommend_draft(conn: &Connection, input: &DraftInput) -> Vec<DraftCandid
             50.0
         };
 
-        // Synergy score with revealed allies (canonical ordering champ_a <= champ_b).
+        // Synergy score with revealed allies (includes both current-patch SoloQ and Pro synergies).
         let mut syn_num = 0.0;
         let mut syn_den = 0.0;
         for &(ally_cid, _) in &input.ally_picks {
@@ -330,7 +356,7 @@ pub fn recommend_draft(conn: &Connection, input: &DraftInput) -> Vec<DraftCandid
             let (g, w): (i64, i64) = conn
                 .query_row(
                     "SELECT SUM(games), SUM(wins) FROM synergy_stats
-                     WHERE patch = ?1 AND champ_a = ?2 AND champ_b = ?3",
+                     WHERE (patch = ?1 OR source = 'pro') AND champ_a = ?2 AND champ_b = ?3",
                     params![input.patch, a, b],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
@@ -449,5 +475,38 @@ mod tests {
         assert!(recs[0].sources.contains(&"Personal".to_string()));
         assert!(recs[0].sources.contains(&"High-Elo".to_string()));
         assert!(!recs.iter().any(|c| c.champ_id == 61)); // already picked by enemy
+    }
+
+    #[test]
+    fn filters_low_sample_offmeta_and_includes_cross_patch_pro_matchups() {
+        let conn = setup_snapshot();
+        conn.execute_batch(
+            r#"
+            INSERT INTO champions VALUES (202,'Jhin','Jhin','','["Marksman"]','AD',9,2,2,'');
+            INSERT INTO champion_role_stats VALUES ('16.1','GLOBAL_HIGH','MIDDLE','MASTER+',202,'soloq',1,1,1,0);
+            INSERT INTO champion_role_stats VALUES ('16.1','GLOBAL_HIGH','MIDDLE','MASTER+',103,'soloq',80,44,80,5);
+            INSERT INTO matchup_stats VALUES ('26.20','PRO',103,'MIDDLE',61,'MIDDLE','pro',20,16,200,5);
+            "#,
+        )
+        .expect("seed extra");
+
+        let input = DraftInput {
+            target_role: "MIDDLE".into(),
+            patch: "16.1".into(),
+            ally_picks: vec![],
+            enemy_picks: vec![(61, "MIDDLE".into())],
+            banned_ids: vec![],
+            personal_mastery: HashMap::new(),
+            personal_wr: HashMap::new(),
+            weights: ScoringWeights::default(),
+            limit: 5,
+        };
+        let recs = recommend_draft(&conn, &input);
+        assert!(recs.iter().any(|c| c.champ_id == 103));
+        // Off-meta 1-game Jhin should be filtered out once role pool >= 150 games.
+        assert!(!recs.iter().any(|c| c.champ_id == 202));
+        let ahri = recs.iter().find(|c| c.champ_id == 103).expect("ahri");
+        // Cross-patch pro matchup (20 games, 16 wins) must raise counter sample >= 60.
+        assert!(ahri.games_sample >= 260);
     }
 }

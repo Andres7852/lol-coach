@@ -11,6 +11,7 @@ import {
 import { formatDuration, formatQueue, formatRole, parseMatchSummary } from "../lib/format";
 import { resolveChampion, type ChampionIndex } from "../lib/champions";
 import { ChampionAvatar } from "../components/ChampionAvatar";
+import { AiCoachCard } from "../components/AiCoachCard";
 
 interface ReviewViewProps {
   profile: SummonerProfile | null;
@@ -277,9 +278,13 @@ export function ReviewView({ profile, matches, championIndex }: ReviewViewProps)
           )}
 
           {aiCoaching && (
-            <div style={{ marginTop: 14, padding: 12, borderRadius: "var(--radius-md)", background: "var(--bg)", border: "1px solid var(--border)" }}>
-              <strong style={{ color: "var(--accent)", fontSize: 13 }}>Análisis del Coach IA (Gemini)</strong>
-              <p style={{ whiteSpace: "pre-line", margin: "6px 0 0" }}>{aiCoaching}</p>
+            <div style={{ marginTop: 14 }}>
+              <AiCoachCard
+                title={`Análisis Post-Partida · ${report.match_id}`}
+                subtitle="Gemini · Errores prioritarios y objetivo medible"
+                content={aiCoaching}
+                onClose={() => setAiCoaching(null)}
+              />
             </div>
           )}
         </section>

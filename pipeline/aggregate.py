@@ -25,7 +25,7 @@ _BENCHMARK_METRICS: tuple[str, ...] = (
 
 def _region_group(region: str, elo_tier: str) -> str:
     upper = region.upper()
-    if upper in ("KR", "EUW1") and elo_tier.upper() == "MASTER+":
+    if upper in ("KR", "EUW1", "NA1") and elo_tier.upper() == "MASTER+":
         return "GLOBAL_HIGH"
     return upper
 
@@ -110,6 +110,7 @@ def aggregate_soloq_records(
         }
     )
     benchmarks: dict[tuple[str, str, str, str, int, str], list[float]] = defaultdict(list)
+    skill_orders: dict[tuple[str, str, int, str, str], list[int]] = {}
 
     for rec in records:
         patch = str(rec["patch"])
@@ -184,6 +185,10 @@ def aggregate_soloq_records(
                     _record_variant(b_entry["core"], core_sig, win)
                 if sit_sig:
                     _record_variant(b_entry["situational"], sit_sig, win)
+
+            so = p.get("skill_order")
+            if isinstance(so, str) and so:
+                _record_variant(skill_orders, f"{patch}|{rgroup}|{cid}|{role}|{so}", win)
 
         for team_parts in by_team.values():
             for pa, pb in combinations(team_parts, 2):
@@ -267,6 +272,19 @@ def aggregate_soloq_records(
             }
             for k, vals in benchmarks.items()
             if vals and (sorted_vals := sorted(vals))
+        ],
+        "champion_skill_orders": [
+            {
+                "patch": parts[0],
+                "region_group": parts[1],
+                "champ_id": int(parts[2]),
+                "role": parts[3],
+                "skill_order": parts[4],
+                "games": gw[0],
+                "wins": gw[1],
+            }
+            for raw_k, gw in skill_orders.items()
+            if len(parts := raw_k.split("|", 4)) == 5
         ],
     }
 
@@ -443,6 +461,17 @@ def write_aggregates(
             ) VALUES (
                 :patch, :region_group, :role, :elo_tier, :champ_id, :metric,
                 :samples, :p25, :p50, :p75
+            )
+            """,
+            rows,
+        )
+    if rows := tables.get("champion_skill_orders"):
+        conn.executemany(
+            """
+            INSERT OR REPLACE INTO champion_skill_orders (
+                patch, region_group, champ_id, role, skill_order, games, wins
+            ) VALUES (
+                :patch, :region_group, :champ_id, :role, :skill_order, :games, :wins
             )
             """,
             rows,

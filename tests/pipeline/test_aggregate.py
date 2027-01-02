@@ -199,6 +199,25 @@ def test_aggregate_filters_consumables_and_starters_when_item_gold_provided():
     assert json.loads(build["situational_items_json"])[0]["items"] == [3053]
 
 
+def test_aggregate_includes_na1_master_in_global_high_and_skill_orders():
+    from pipeline.ingest_matches import _derive_skill_order
+
+    assert _derive_skill_order([1, 2, 3, 1, 1, 4, 1, 3, 1, 3, 4, 3, 3, 2, 2]) == "Q > E > W"
+    rec = _record("NA1_1", "NA1", "MASTER+")
+    ahri = next(p for p in rec["participants"] if p["champ_id"] == 103)
+    ahri["skill_order"] = "Q > W > E"
+    tables = aggregate_soloq_records([rec])
+    assert any(
+        r["region_group"] == "GLOBAL_HIGH" and r["champ_id"] == 103
+        for r in tables["champion_role_stats"]
+    )
+    so_rows = [r for r in tables["champion_skill_orders"] if r["champ_id"] == 103]
+    assert len(so_rows) == 1
+    assert so_rows[0]["skill_order"] == "Q > W > E"
+    assert so_rows[0]["games"] == 1
+    assert so_rows[0]["wins"] == 1
+
+
 def test_situational_items_uses_purchase_order_not_inventory_slots():
     rec = _record("KR_1", "KR", "MASTER+")
     ahri = next(p for p in rec["participants"] if p["champ_id"] == 103)

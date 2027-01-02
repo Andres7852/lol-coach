@@ -61,6 +61,7 @@ def _extract_timeline_features(
             "gank_deaths_pre10": 0,
             "obj_participations": 0,
             "purchase_order": [],
+            "skill_levels": [],
         }
         for pid in participants_by_id
     }
@@ -152,6 +153,12 @@ def _extract_timeline_features(
                                 break
                     if after_id > 0 and len(order) < 60:
                         order.append(after_id)
+            elif etype == "SKILL_LEVEL_UP":
+                if ev.get("levelUpType") == "NORMAL":
+                    pid = int(ev.get("participantId", 0))
+                    slot = int(ev.get("skillSlot", 0))
+                    if pid in out and slot in (1, 2, 3, 4):
+                        out[pid]["skill_levels"].append(slot)
             elif etype == "ELITE_MONSTER_KILL":
                 if ev.get("monsterType") not in _MAJOR_MONSTERS:
                     continue
@@ -163,6 +170,28 @@ def _extract_timeline_features(
                         out[pid]["obj_participations"] += 1
 
     return out
+
+
+def _derive_skill_order(skill_levels: list[int]) -> str | None:
+    """Derives max order like 'Q > E > W' from timeline SKILL_LEVEL_UP events."""
+    if not skill_levels:
+        return None
+    slot_map = {1: "Q", 2: "W", 3: "E"}
+    counts = {1: 0, 2: 0, 3: 0}
+    maxed_at: dict[int, int] = {}
+    for idx, slot in enumerate(skill_levels):
+        if slot not in slot_map:
+            continue
+        counts[slot] += 1
+        if counts[slot] == 5 and slot not in maxed_at:
+            maxed_at[slot] = idx
+    if not any(v >= 2 for v in counts.values()):
+        return None
+    ordered = sorted(
+        (1, 2, 3),
+        key=lambda s: (0 if s in maxed_at else 1, maxed_at.get(s, 999), -counts[s], s),
+    )
+    return " > ".join(slot_map[s] for s in ordered)
 
 
 def extract_match_record(
@@ -257,6 +286,7 @@ def extract_match_record(
                 "gank_deaths_pre10": tl.get("gank_deaths_pre10"),
                 "obj_participations": tl.get("obj_participations"),
                 "purchase_order": filtered_order,
+                "skill_order": _derive_skill_order(tl.get("skill_levels") or []),
             }
         )
 
@@ -280,7 +310,7 @@ def extract_match_record(
 
 
 def _fetch_seed_puuids(
-    client: RiotClient, platform_host: str, elo_tier: str, max_players: int = 40
+    client: RiotClient, platform_host: str, elo_tier: str, max_players: int = 80
 ) -> list[str]:
     tier = elo_tier.upper()
     if tier in _HIGH_ELO_TIERS:
@@ -307,7 +337,7 @@ def sample_region_matches(
     seen_match_ids: set[str],
     max_new_matches: int,
     min_duration_sec: int = 300,
-    matches_per_player: int = 5,
+    matches_per_player: int = 8,
 ) -> list[dict[str, Any]]:
     """Sample Match-V5 matches + timelines incrementally, returning partial progress on 429."""
     platform = region.upper()

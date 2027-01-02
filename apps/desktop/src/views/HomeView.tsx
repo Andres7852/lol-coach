@@ -16,6 +16,7 @@ import {
   type ChampionIndex,
 } from "../lib/champions";
 import { ChampionAvatar } from "../components/ChampionAvatar";
+import { AiCoachCard } from "../components/AiCoachCard";
 import {
   buildShowcaseItems,
   ChampionShowcase3D,
@@ -210,8 +211,13 @@ export function HomeView({
           </div>
 
           {aiCoaching && (
-            <div className="panel" style={{ background: "var(--bg)", marginBottom: 14 }}>
-              <p style={{ whiteSpace: "pre-line", margin: 0 }}>{aiCoaching}</p>
+            <div style={{ marginBottom: 14 }}>
+              <AiCoachCard
+                title={`Revisión Macro · ${report.match_id}`}
+                subtitle="Gemini · Basado en tus timestamps y benchmarks"
+                content={aiCoaching}
+                onClose={() => setAiCoaching(null)}
+              />
             </div>
           )}
 

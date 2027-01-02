@@ -4,6 +4,7 @@ fallback_locale: "en_US"
 global_high_elo_regions:
   - "KR"
   - "EUW1"
+  - "NA1"
 
 local_region: "LA1"
 
@@ -28,7 +29,7 @@ pro_leagues:
 
 # 150 days captures Worlds, Demacia Cup, and full regional playoffs even during offseason.
 pro_lookback_days: 150
-# Runs every 3 hours (8x/day) on public GitHub Actions; accumulates thousands of matches per patch.
-max_matches_per_region_run: 50
+# Runs hourly on public GitHub Actions (concurrency-guarded); builds 2,000-5,000+ match pools at $0/month.
+max_matches_per_region_run: 100
 min_game_duration_sec: 300
-rolling_patches_to_keep: 2
+rolling_patches_to_keep: 3

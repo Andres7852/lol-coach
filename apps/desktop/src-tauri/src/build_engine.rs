@@ -320,9 +320,30 @@ fn filter_completed_items(
         .collect()
 }
 
+fn load_top_skill_order(
+    conn: &Connection,
+    patch: &str,
+    region_group: &str,
+    champ_id: i64,
+    role: &str,
+) -> Option<String> {
+    conn.query_row(
+        "SELECT skill_order FROM champion_skill_orders
+         WHERE patch = ?1 AND region_group = ?2 AND champ_id = ?3 AND role = ?4
+         ORDER BY games DESC, wins DESC LIMIT 1",
+        params![patch, region_group, champ_id, role],
+        |r| r.get(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
+}
+
 fn build_options_from_row(
     conn: &Connection,
+    patch: &str,
     role: &str,
+    champ_id: i64,
     my_profile: Option<&ChampProfile>,
     enemy_team_ids: &[i64],
     label_prefix: &str,
@@ -384,6 +405,8 @@ fn build_options_from_row(
 
     let baseline_wr = winrate;
     let item_gold = load_item_gold_map(conn);
+    let skill_order = load_top_skill_order(conn, patch, "GLOBAL_HIGH", champ_id, role)
+        .or_else(|| load_top_skill_order(conn, patch, "LA1", champ_id, role));
 
     // Pick up to 3 distinct slots: index 0 stays most popular (Meta);
     // for slot 1+, prefer the highest empirical-WPA remaining variant when `wins` exists.
@@ -505,7 +528,7 @@ fn build_options_from_row(
             alternate_items,
             potions_optionals: potions.clone(),
             situational_items: raw_sit,
-            skill_order: None,
+            skill_order: skill_order.clone(),
         });
     }
     out
@@ -604,7 +627,9 @@ pub fn recommend_build(
 
     let mut options = build_options_from_row(
         conn,
+        patch,
         role,
+        champ_id,
         my_profile.as_ref(),
         enemy_team_ids,
         if chosen_enemy > 0 { "Top vs Matchup" } else { "Más popular (KR/EUW)" },
@@ -626,7 +651,9 @@ pub fn recommend_build(
             };
             let extra = build_options_from_row(
                 conn,
+                patch,
                 role,
+                champ_id,
                 my_profile.as_ref(),
                 enemy_team_ids,
                 "Meta general (KR/EUW)",
@@ -657,7 +684,9 @@ pub fn recommend_build(
             };
             let extra = build_options_from_row(
                 conn,
+                patch,
                 role,
+                champ_id,
                 my_profile.as_ref(),
                 enemy_team_ids,
                 "Variante LAN (LA1)",

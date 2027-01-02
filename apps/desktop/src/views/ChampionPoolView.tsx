@@ -8,6 +8,7 @@ import {
 import { formatRole } from "../lib/format";
 import { resolveChampion, type ChampionIndex } from "../lib/champions";
 import { ChampionAvatar } from "../components/ChampionAvatar";
+import { AiCoachCard } from "../components/AiCoachCard";
 
 interface ChampionPoolViewProps {
   championIndex: ChampionIndex;
@@ -177,12 +178,12 @@ export function ChampionPoolView({ championIndex }: ChampionPoolViewProps) {
           </div>
 
           {aiAdvice && (
-            <section className="panel view-enter">
-              <div className="panel-header">
-                <h3>Recomendación IA de Champion Pool</h3>
-              </div>
-              <p style={{ whiteSpace: "pre-line", margin: 0 }}>{aiAdvice}</p>
-            </section>
+            <AiCoachCard
+              title={`Estrategia de Champion Pool · ${formatRole(role)}`}
+              subtitle="Gemini · Huecos de daño, frontline y estilo"
+              content={aiAdvice}
+              onClose={() => setAiAdvice(null)}
+            />
           )}
 
           <div className="grid-2">
